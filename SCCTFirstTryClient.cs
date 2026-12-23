@@ -63,7 +63,7 @@ namespace SCCTFirstTry
 
     static class Constants
     {
-        public const string ClientVersion = "2.0.0";
+        public const string ClientVersion = "2.0.1";
         public const string EnhancerVersion = "1.3.0";
         public const string EnhancerFileName = "scct_coop_enhancer-1.3.0.exe";
         public const string EnhancerDownloadUrl = "https://github.com/sholtrop/scct_enhanced_coop/releases/download/1.3.0/scct_coop_enhancer-1.3.0.exe";
@@ -85,47 +85,55 @@ namespace SCCTFirstTry
         public static readonly string[] EnhancedAudioItems = { "dsound.dll", "dsoal-aldrv.dll", "alsoft.ini" };
 
         // Preset Ultra-Stable Co-op pour Remaster 2.1.0 (reduit VRAM 180-270 Mo -> ~30-50 Mo, 0 conflit dialogues/lockstep)
-        public static readonly KeyValuePair<string, string>[] SafeRemasterPreset = new[]
+        public static readonly IniRule[] SafeRemasterPreset = new[]
         {
             // [Localization] - evite double sous-titres + crash Displace (#5)
-            new KeyValuePair<string, string>("DisplayDialogs", "0"),
-            new KeyValuePair<string, string>("DialogShowEchelonComms", "0"),
-            new KeyValuePair<string, string>("DialogShowInterrogations", "0"),
-            new KeyValuePair<string, string>("DialogShowVideos", "0"),
-            new KeyValuePair<string, string>("DialogShowBarks", "0"),
-            new KeyValuePair<string, string>("DisplayOnlyNativeDialogs", "0"),
-            new KeyValuePair<string, string>("AllowInGameSubtitlesOnMinimalHud", "0"),
+            new IniRule("Localization", "DisplayDialogs", "0"),
+            new IniRule("Localization", "DialogShowEchelonComms", "0"),
+            new IniRule("Localization", "DialogShowInterrogations", "0"),
+            new IniRule("Localization", "DialogShowVideos", "0"),
+            new IniRule("Localization", "DialogShowBarks", "0"),
+            new IniRule("Localization", "DisplayOnlyNativeDialogs", "0"),
+            new IniRule("Localization", "AllowInGameSubtitlesOnMinimalHud", "0"),
             // [Effects] - coupe DoF/SMAA (50-80 Mo + bug AMD RESZ) et reflexions (offsets en dur)
-            new KeyValuePair<string, string>("DepthOfFieldStrength", "0.0"),
-            new KeyValuePair<string, string>("ApplyDoFToAiming", "0"),
-            new KeyValuePair<string, string>("ApplyDoFToCameras", "0"),
-            new KeyValuePair<string, string>("ApplyDoFToFirstPersonMode", "0"),
-            new KeyValuePair<string, string>("ReflectionQuality", "0"),
+            new IniRule("Effects", "DepthOfFieldStrength", "0.0"),
+            new IniRule("Effects", "ApplyDoFToAiming", "0"),
+            new IniRule("Effects", "ApplyDoFToCameras", "0"),
+            new IniRule("Effects", "ApplyDoFToFirstPersonMode", "0"),
+            new IniRule("Effects", "ReflectionQuality", "0"),
             // [Weapons] - valeurs vanilla pour zero desynchro lockstep
-            new KeyValuePair<string, string>("PistolAccuracyBase", "0.8"),
-            new KeyValuePair<string, string>("RifleAccuracyBase", "0.5"),
-            new KeyValuePair<string, string>("PistolMoveSpeedPenaltyMult", "1"),
-            new KeyValuePair<string, string>("RifleMoveSpeedPenaltyMult", "1"),
-            new KeyValuePair<string, string>("PistolReticleSettleMult", "1"),
-            new KeyValuePair<string, string>("RifleReticleSettleMult", "1"),
+            new IniRule("Weapons", "PistolAccuracyBase", "0.8"),
+            new IniRule("Weapons", "RifleAccuracyBase", "0.5"),
+            new IniRule("Weapons", "PistolMoveSpeedPenaltyMult", "1"),
+            new IniRule("Weapons", "RifleMoveSpeedPenaltyMult", "1"),
+            new IniRule("Weapons", "PistolReticleSettleMult", "1"),
+            new IniRule("Weapons", "RifleReticleSettleMult", "1"),
             // [Fixes]
-            new KeyValuePair<string, string>("HighFpsForcedTickrate", "0"),
-            new KeyValuePair<string, string>("FixBathhouseVentEnemySpotted", "0"),
+            new IniRule("Fixes", "HighFpsForcedTickrate", "0"),
+            new IniRule("Fixes", "FixBathhouseVentEnemySpotted", "0"),
             // [Gameplay]
-            new KeyValuePair<string, string>("EnableCustomLoadouts", "0"),
-            new KeyValuePair<string, string>("EnableOpsatStatistics", "0"),
-            new KeyValuePair<string, string>("EnableOpsatCentering", "0"),
-            new KeyValuePair<string, string>("EnableReactiveShoulderLight", "0"),
-            new KeyValuePair<string, string>("EnableCustomDifficulties", "0"),
-            new KeyValuePair<string, string>("EnableScreenshotMode", "0"),
+            new IniRule("Gameplay", "EnableCustomLoadouts", "0"),
+            new IniRule("Gameplay", "EnableOpsatStatistics", "0"),
+            new IniRule("Gameplay", "EnableOpsatCentering", "0"),
+            new IniRule("Gameplay", "EnableReactiveShoulderLight", "0"),
+            new IniRule("Gameplay", "EnableCustomDifficulties", "0"),
+            new IniRule("Gameplay", "EnableScreenshotMode", "0"),
             // [Pyramid] - taille stock 256 (evite x4 VRAM)
-            new KeyValuePair<string, string>("Size", "256"),
-            new KeyValuePair<string, string>("ReduceThermalBlooming", "0"),
+            new IniRule("Pyramid", "Size", "256"),
+            new IniRule("Pyramid", "ReduceThermalBlooming", "0"),
             // [Bloom] - bloom moderne sans shimmer, version legere RGBA8 W/4
-            new KeyValuePair<string, string>("KarisAverage", "0"),
-            new KeyValuePair<string, string>("OutputDivisor", "4"),
-            new KeyValuePair<string, string>("UseFP16", "0")
+            new IniRule("Bloom", "KarisAverage", "0"),
+            new IniRule("Bloom", "OutputDivisor", "4"),
+            new IniRule("Bloom", "UseFP16", "0")
         };
+    }
+
+    class IniRule
+    {
+        public string Section;
+        public string Key;
+        public string Value;
+        public IniRule(string s, string k, string v) { Section = s; Key = k; Value = v; }
     }
 
     class AdapterChoice
@@ -339,26 +347,32 @@ namespace SCCTFirstTry
             try
             {
                 var cur = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                string section = "";
                 foreach (var raw in File.ReadAllLines(iniPath))
                 {
                     string line = raw.Trim();
-                    if (line.Length == 0 || line.StartsWith(";") || line.StartsWith("#") || line.StartsWith("[")) continue;
+                    if (line.Length == 0 || line.StartsWith(";") || line.StartsWith("#")) continue;
+                    if (line.StartsWith("[") && line.EndsWith("]"))
+                    {
+                        section = line.Substring(1, line.Length - 2).Trim();
+                        continue;
+                    }
                     int eq = line.IndexOf('=');
                     if (eq <= 0) continue;
                     string k = line.Substring(0, eq).Trim();
                     string v = line.Substring(eq + 1).Trim();
                     int cmt = v.IndexOf(';');
                     if (cmt >= 0) v = v.Substring(0, cmt).Trim();
-                    cur[k] = v;
+                    cur[section + "." + k] = v;
                 }
 
-                foreach (var kv in Constants.SafeRemasterPreset)
+                foreach (var rule in Constants.SafeRemasterPreset)
                 {
                     string val;
-                    if (!cur.TryGetValue(kv.Key, out val)) continue;
-                    if (!val.Equals(kv.Value, StringComparison.OrdinalIgnoreCase))
+                    if (!cur.TryGetValue(rule.Section + "." + rule.Key, out val)) continue;
+                    if (!val.Equals(rule.Value, StringComparison.OrdinalIgnoreCase))
                     {
-                        risky.Add(kv.Key + "=" + val);
+                        risky.Add(rule.Key + "=" + val);
                     }
                 }
             }
@@ -373,29 +387,38 @@ namespace SCCTFirstTry
             if (!File.Exists(bak)) File.Copy(iniPath, bak, false);
 
             var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var kv in Constants.SafeRemasterPreset) map[kv.Key] = kv.Value;
+            foreach (var rule in Constants.SafeRemasterPreset) map[rule.Section + "." + rule.Key] = rule.Value;
 
             string[] lines = File.ReadAllLines(iniPath, Encoding.UTF8);
+            string section = "";
             int changed = 0;
             for (int i = 0; i < lines.Length; i++)
             {
                 string trimmed = lines[i].Trim();
-                if (trimmed.Length == 0 || trimmed.StartsWith(";") || trimmed.StartsWith("#") || trimmed.StartsWith("[")) continue;
+                if (trimmed.Length == 0 || trimmed.StartsWith(";") || trimmed.StartsWith("#")) continue;
+                if (trimmed.StartsWith("[") && trimmed.EndsWith("]"))
+                {
+                    section = trimmed.Substring(1, trimmed.Length - 2).Trim();
+                    continue;
+                }
                 int eq = lines[i].IndexOf('=');
                 if (eq <= 0) continue;
                 string key = lines[i].Substring(0, eq).Trim();
                 string want;
-                if (map.TryGetValue(key, out want))
+                if (map.TryGetValue(section + "." + key, out want))
                 {
-                    string curVal = lines[i].Substring(eq + 1).Trim();
+                    string rhs = lines[i].Substring(eq + 1);
+                    int cmt = rhs.IndexOf(';');
+                    string curVal = (cmt >= 0 ? rhs.Substring(0, cmt) : rhs).Trim();
+                    string tailComment = cmt >= 0 ? (" " + rhs.Substring(cmt).Trim()) : "";
                     if (!curVal.Equals(want, StringComparison.OrdinalIgnoreCase))
                     {
-                        lines[i] = key + "=" + want;
+                        lines[i] = key + "=" + want + tailComment;
                         changed++;
                     }
                 }
             }
-            File.WriteAllLines(iniPath, lines, Encoding.UTF8);
+            if (changed > 0) File.WriteAllLines(iniPath, lines, Encoding.UTF8);
             return changed;
         }
     }
@@ -947,8 +970,8 @@ namespace SCCTFirstTry
         public MainForm()
         {
             Text = "SCCT Chaos Theory — Client Co-op First Try v" + Constants.ClientVersion;
-            Size = new Size(960, 790);
-            MinimumSize = new Size(940, 770);
+            Size = new Size(960, 845);
+            MinimumSize = new Size(940, 825);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = BgDark;
             ForeColor = TextLight;
@@ -999,10 +1022,10 @@ namespace SCCTFirstTry
             };
             header.Controls.Add(lblTitle);
             header.Controls.Add(lblStatus);
-            Controls.Add(header);
-
+            // En WinForms, DockStyle.Fill doit etre ajoute AVANT DockStyle.Top pour commencer sous le header
             var body = new Panel { Dock = DockStyle.Fill };
             Controls.Add(body);
+            Controls.Add(header);
 
             var lblDir = new Label { Text = "Dossier du jeu :", Location = new Point(14, 14), AutoSize = true, ForeColor = TextMuted };
             txtGameDir = new TextBox { Location = new Point(120, 11), Width = 700, BackColor = PanelDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
@@ -1037,7 +1060,8 @@ namespace SCCTFirstTry
             };
             lvChecks.Columns.Add("Verification", 265);
             lvChecks.Columns.Add("Statut", 105);
-            lvChecks.Columns.Add("Detail", 525);
+            lvChecks.Columns.Add("Detail", 522);
+            lvChecks.UseCompatibleStateImageBehavior = false;
             body.Controls.Add(lvChecks);
 
             // Ligne 1 de boutons
@@ -1092,7 +1116,7 @@ namespace SCCTFirstTry
             // Panneau Reseau / Parite
             var grpNet = new GroupBox
             {
-                Text = " Reseau & Verification de parite avec ton ami (UDP 9106 / 9100 / 9103) ",
+                Text = " Reseau && Verification de parite avec ton ami (UDP 9106 / 9100 / 9103) ",
                 Location = new Point(14, 384),
                 Width = 916,
                 Height = 148,
@@ -1733,8 +1757,6 @@ namespace SCCTFirstTry
             string bindIp = sel != null ? sel.Ip : "";
             string friendIpStr = txtFriendIp.Text.Trim();
             bool injectUnicast = chkInjectUnicast.Checked;
-            string gameExe = Path.Combine(gameDir, "System", "splintercell3.exe");
-            bool wantLaa = PeHelper.IsLargeAddressAware(gameExe);
 
             string args = "--lan --resync --game-dir \"" + gameDir + "\"";
             if (!string.IsNullOrEmpty(bindIp)) args += " --bind-ip " + bindIp;
