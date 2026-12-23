@@ -63,7 +63,7 @@ namespace SCCTFirstTry
 
     static class Constants
     {
-        public const string ClientVersion = "2.1.0";
+        public const string ClientVersion = "2.1.1";
         public const string EnhancerVersion = "1.3.0";
         public const string EnhancerFileName = "scct_coop_enhancer-1.3.0.exe";
         public const string EnhancerDownloadUrl = "https://github.com/sholtrop/scct_enhanced_coop/releases/download/1.3.0/scct_coop_enhancer-1.3.0.exe";
@@ -87,6 +87,15 @@ namespace SCCTFirstTry
         public const byte StockTickRateByte = 0x23;            // 35 Hz
         public const byte TargetTickRateByte = 0x3C;           // 60 Hz
         public const uint GetNetDeltaTimeVa = 0x1095CED0;      // 33 bytes + 13x 0xCC padding = 46 bytes
+
+        // Offsets diagnostic live (scct_enhanced_coop research/lockstep-sync-and-desyncs.md + trace.rs)
+        public const uint TraceCmpVa = 0x10DF86BA;             // 0xE9 when enhancer trace/resync hook is attached
+        public const uint FrameCounterVa = 0x111C8B38;
+        public const uint SessionPtrVa = 0x111F559C;
+        public const uint SyncEnginePtrVa = 0x111F55A4;
+        public const uint WarmupFlagVa = 0x111F55E0;
+        public const uint UserChecksum0Va = 0x111F5F14;
+        public const uint UserChecksum1Va = 0x111F5F18;
 
         public static readonly byte[] CoopSettersOrig = {
             0x6A, 0x32, 0xE8, 0xB2, 0x30, 0x49, 0x00, 0x8B, 0x0D, 0xA4, 0x55, 0x1F, 0x11,
@@ -218,6 +227,10 @@ namespace SCCTFirstTry
         public bool OnlineCaveDirty = false;
         public string OnlineCaveIp = "";
         public bool Tick60Enabled = true;
+        public bool LiveHooked = false;
+        public bool LiveCaveEnabled = false;
+        public int LiveTickHz = 0;
+        public bool LiveDeltaPatched = false;
         public string HostName = Environment.MachineName;
 
         public bool AllLocalOk
@@ -264,6 +277,13 @@ namespace SCCTFirstTry
             sb.Append("fw_enh=").Append(FirewallEnhancerOk ? "1" : "0").Append('\n');
             sb.Append("fw_self=").Append(FirewallSelfOk ? "1" : "0").Append('\n');
             sb.Append("tick60=").Append(Tick60Enabled ? "1" : "0").Append('\n');
+            if (GameRunning)
+            {
+                sb.Append("live_hook=").Append(LiveHooked ? "1" : "0").Append('\n');
+                sb.Append("live_cave=").Append(LiveCaveEnabled ? "1" : "0").Append('\n');
+                sb.Append("live_tick=").Append(LiveTickHz).Append('\n');
+                sb.Append("live_delta=").Append(LiveDeltaPatched ? "1" : "0").Append('\n');
+            }
             return sb.ToString();
         }
 
@@ -649,6 +669,22 @@ namespace SCCTFirstTry
             s.GameFound = IsValidGameDir(s.GameDir);
             s.SteamRunning = IsProcessRunning("steam");
             s.GameRunning = IsProcessRunning("splintercell3");
+            if (s.GameRunning)
+            {
+                var gprocs = Process.GetProcessesByName("splintercell3");
+                if (gprocs.Length > 0)
+                {
+                    var ls = MemoryPatcher.ReadLiveStats(gprocs[0].Id);
+                    if (ls.Valid)
+                    {
+                        s.LiveHooked = ls.Hooked;
+                        s.LiveCaveEnabled = ls.CaveEnabled;
+                        s.LiveTickHz = ls.TickHz;
+                        s.LiveDeltaPatched = ls.DeltaPatched;
+                    }
+                    foreach (var gp in gprocs) { try { gp.Dispose(); } catch { } }
+                }
+            }
 
             if (!s.GameFound) return s;
 
@@ -842,6 +878,51 @@ namespace SCCTFirstTry
             catch { }
 
             return list.OrderBy(a => a.Priority).ThenBy(a => a.Ip).ToList();
+        }
+    }
+
+    class LiveStatsSnapshot
+    {
+        public bool Valid;
+        public int Pid;
+        public bool Hooked;
+        public bool CaveEnabled;
+        public string CaveIp = "";
+        public string LanPeerIp = "";
+        public int TickHz;
+        public bool DeltaPatched;
+        public uint FrameCounter;
+        public uint WarmupFlag;
+        public uint SessionPtr;
+        public uint SessionState38;
+        public uint SyncEnginePtr;
+        public uint Step;
+        public uint Status;
+        public uint Rate7C;
+        public uint NegotiatedRate80;
+        public uint MaxRate84;
+        public uint UserChk0;
+        public uint UserChk1;
+
+        public string StateSignature()
+        {
+            return Hooked + "|" + CaveEnabled + "|" + CaveIp + "|" + TickHz + "|" + DeltaPatched
+                + "|" + WarmupFlag + "|" + (SessionPtr != 0) + "|" + SessionState38
+                + "|" + (SyncEnginePtr != 0) + "|" + Status + "|" + NegotiatedRate80 + "|" + MaxRate84;
+        }
+
+        public string ToShortLine(double fps)
+        {
+            return "PID=" + Pid
+                + " hook=" + (Hooked ? "OK" : "NO")
+                + " cave=" + (CaveEnabled ? ("1(" + CaveIp + ")") : "0")
+                + " tick=" + TickHz + "Hz"
+                + " delta=" + (DeltaPatched ? "PD" : "OR")
+                + " fps~" + fps.ToString("0.0")
+                + " wf=" + WarmupFlag
+                + " s38=" + (SessionPtr != 0 ? SessionState38.ToString() : "-")
+                + " se=" + (SyncEnginePtr != 0 ? ("step=" + Step + "/st=" + Status + "/r=" + NegotiatedRate80 + "/" + MaxRate84) : "0")
+                + " chk=" + UserChk0.ToString("X") + "/" + UserChk1.ToString("X");
         }
     }
 
@@ -1050,6 +1131,72 @@ namespace SCCTFirstTry
             }
         }
 
+        public static LiveStatsSnapshot ReadLiveStats(int pid)
+        {
+            var s = new LiveStatsSnapshot { Pid = pid };
+            IntPtr hProc = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return s;
+            try
+            {
+                long baseLong;
+                using (var p = Process.GetProcessById(pid))
+                {
+                    if (p.MainModule == null) return s;
+                    baseLong = p.MainModule.BaseAddress.ToInt64();
+                }
+                byte[] mz = new byte[2];
+                if (!ReadExact(hProc, (uint)baseLong, mz) || mz[0] != (byte)'M' || mz[1] != (byte)'Z') return s;
+                long d = baseLong - Constants.PeImageBase;
+
+                byte[] cmp = new byte[1];
+                if (ReadExact(hProc, (uint)(Constants.TraceCmpVa + d), cmp)) s.Hooked = (cmp[0] == 0xE9);
+
+                byte[] en = new byte[1];
+                if (ReadExact(hProc, (uint)(Constants.OnlineCaveEnabledVa + d), en)) s.CaveEnabled = (en[0] == 1);
+
+                byte[] cip = new byte[4];
+                if (ReadExact(hProc, (uint)(Constants.OnlineCaveIpVa + d), cip)) s.CaveIp = new IPAddress(cip).ToString();
+
+                byte[] lip = new byte[4];
+                if (ReadExact(hProc, (uint)(Constants.LanPeerVa + d), lip)) s.LanPeerIp = new IPAddress(lip).ToString();
+
+                byte[] tk = new byte[1];
+                if (ReadExact(hProc, (uint)(Constants.CoopSettersVa + Constants.CoopMaxTickRateOffset + d), tk)) s.TickHz = tk[0];
+
+                byte[] pd = BuildPeriodDelta(Constants.GetNetDeltaOrig);
+                byte[] dl = new byte[pd.Length];
+                if (ReadExact(hProc, (uint)(Constants.GetNetDeltaTimeVa + d), dl))
+                    s.DeltaPatched = dl.SequenceEqual(pd);
+
+                s.FrameCounter = ReadU32(hProc, (uint)(Constants.FrameCounterVa + d));
+                s.WarmupFlag = ReadU32(hProc, (uint)(Constants.WarmupFlagVa + d));
+                s.UserChk0 = ReadU32(hProc, (uint)(Constants.UserChecksum0Va + d));
+                s.UserChk1 = ReadU32(hProc, (uint)(Constants.UserChecksum1Va + d));
+                s.SessionPtr = ReadU32(hProc, (uint)(Constants.SessionPtrVa + d));
+                if (s.SessionPtr != 0) s.SessionState38 = ReadU32(hProc, s.SessionPtr + 0x38);
+                s.SyncEnginePtr = ReadU32(hProc, (uint)(Constants.SyncEnginePtrVa + d));
+                if (s.SyncEnginePtr != 0)
+                {
+                    s.Step = ReadU32(hProc, s.SyncEnginePtr + 0x5C);
+                    s.Status = ReadU32(hProc, s.SyncEnginePtr + 0x68);
+                    s.Rate7C = ReadU32(hProc, s.SyncEnginePtr + 0x7C);
+                    s.NegotiatedRate80 = ReadU32(hProc, s.SyncEnginePtr + 0x80);
+                    s.MaxRate84 = ReadU32(hProc, s.SyncEnginePtr + 0x84);
+                }
+                s.Valid = true;
+            }
+            catch { }
+            finally { CloseHandle(hProc); }
+            return s;
+        }
+
+        static uint ReadU32(IntPtr hProc, uint va)
+        {
+            byte[] buf = new byte[4];
+            if (!ReadExact(hProc, va, buf)) return 0;
+            return BitConverter.ToUInt32(buf, 0);
+        }
+
         static bool ReadExact(IntPtr hProc, uint va, byte[] buf)
         {
             UIntPtr read;
@@ -1088,6 +1235,7 @@ namespace SCCTFirstTry
         CheckBox chkCleanAudio;
         CheckBox chkInjectUnicast;
         CheckBox chkTick60;
+        CheckBox chkLiveLog;
         Button btnBrowse;
         Button btnCheckFix;
         Button btnStartSteam;
@@ -1097,6 +1245,7 @@ namespace SCCTFirstTry
         Button btnRestore;
         Button btnTestPeer;
         Button btnLaunchLan;
+        Button btnAttachLive;
         Button btnHostCode;
         Button btnJoinCode;
         ListView lvChecks;
@@ -1108,6 +1257,7 @@ namespace SCCTFirstTry
         volatile bool serverRunning = true;
         volatile bool isBusy = false;
         volatile bool tick60Desired = true;
+        volatile bool liveLogActive = true;
         Process runningEnhancerProc;
 
         readonly Color BgDark = Color.FromArgb(18, 22, 24);
@@ -1136,6 +1286,7 @@ namespace SCCTFirstTry
                 txtGameDir.Text = detected;
                 RefreshAdapters();
                 StartParityListener();
+                StartLiveStatsMonitor();
                 Log("Client SCCT First Try v" + Constants.ClientVersion + " pret.");
                 if (!string.IsNullOrEmpty(detected))
                     Log("Jeu detecte : " + detected);
@@ -1147,6 +1298,7 @@ namespace SCCTFirstTry
             FormClosing += (s, e) =>
             {
                 serverRunning = false;
+                liveLogActive = false;
                 try { if (parityServer != null) parityServer.Close(); } catch { }
                 DetachEnhancerProcess();
             };
@@ -1309,10 +1461,24 @@ namespace SCCTFirstTry
                 currentSnap.Tick60Enabled = tick60Desired;
             };
 
-            btnLaunchLan = MakeButton("LANCER LE COOP (LAN / VPN)", 560, 57, 340, 44, AccentGreen, Color.FromArgb(12, 20, 14));
-            btnLaunchLan.Font = new Font("Segoe UI", 10.5f, FontStyle.Bold);
+            btnLaunchLan = MakeButton("LANCER LE COOP (LAN / VPN)", 560, 54, 340, 38, AccentGreen, Color.FromArgb(12, 20, 14));
+            btnLaunchLan.Font = new Font("Segoe UI", 10.2f, FontStyle.Bold);
             btnLaunchLan.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             btnLaunchLan.Click += async (s, e) => await LaunchLanAsync();
+
+            btnAttachLive = MakeButton("Attacher jeu ouvert (Steam)", 560, 96, 215, 28, Color.FromArgb(52, 82, 98));
+            btnAttachLive.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btnAttachLive.Click += async (s, e) => await AttachLiveAsync();
+
+            chkLiveLog = new CheckBox
+            {
+                Text = "Log stats live",
+                Location = new Point(784, 100),
+                AutoSize = true,
+                Checked = true,
+                ForeColor = TextLight
+            };
+            chkLiveLog.CheckedChanged += (s, e) => { liveLogActive = chkLiveLog.Checked; };
 
             var lblFallback = new Label { Text = "Secours Code ami :", Location = new Point(14, 143), AutoSize = true, ForeColor = TextMuted };
             btnHostCode = MakeButton("Host (Code ami)", 148, 139, 130, 25, Color.FromArgb(50, 62, 70));
@@ -1326,7 +1492,7 @@ namespace SCCTFirstTry
             grpNet.Controls.AddRange(new Control[] {
                 lblAd, cmbAdapter, btnRefreshNet,
                 lblFriend, txtFriendIp, btnTestPeer,
-                chkInjectUnicast, chkTick60, btnLaunchLan,
+                chkInjectUnicast, chkTick60, btnLaunchLan, btnAttachLive, chkLiveLog,
                 lblFallback, btnHostCode, txtFriendCode, btnJoinCode, lblTip
             });
 
@@ -1390,6 +1556,7 @@ namespace SCCTFirstTry
                 btnToggleLaa.Enabled = en;
                 btnTestPeer.Enabled = en;
                 btnLaunchLan.Enabled = en;
+                btnAttachLive.Enabled = en;
                 btnHostCode.Enabled = en;
                 btnJoinCode.Enabled = en;
             });
@@ -1453,6 +1620,69 @@ namespace SCCTFirstTry
                     else if (top.Ip == "10.8.0.3") txtFriendIp.Text = "10.8.0.2";
                 }
             }
+        }
+
+        void StartLiveStatsMonitor()
+        {
+            Task.Run(() =>
+            {
+                int lastPid = 0;
+                uint lastFc = 0;
+                DateTime lastFcTime = DateTime.UtcNow;
+                string lastSig = "";
+                int tickCount = 0;
+                while (serverRunning)
+                {
+                    Thread.Sleep(1000);
+                    if (!liveLogActive) continue;
+                    var procs = Process.GetProcessesByName("splintercell3");
+                    if (procs.Length == 0)
+                    {
+                        if (lastPid != 0)
+                        {
+                            AppendLiveLog("Jeu ferme (ancien PID=" + lastPid + ").");
+                            lastPid = 0; lastSig = ""; lastFc = 0;
+                        }
+                        continue;
+                    }
+                    int pid = procs[0].Id;
+                    foreach (var p in procs) { try { p.Dispose(); } catch { } }
+                    var st = MemoryPatcher.ReadLiveStats(pid);
+                    if (!st.Valid) continue;
+
+                    DateTime now = DateTime.UtcNow;
+                    double dt = (now - lastFcTime).TotalSeconds;
+                    double fps = (pid == lastPid && dt > 0.2 && st.FrameCounter >= lastFc)
+                        ? ((st.FrameCounter - lastFc) / dt) : 0.0;
+                    lastFc = st.FrameCounter;
+                    lastFcTime = now;
+                    lastPid = pid;
+
+                    string sig = st.StateSignature();
+                    tickCount++;
+                    if (sig != lastSig || (st.SyncEnginePtr != 0 && (tickCount % 3 == 0)) || (tickCount % 10 == 0))
+                    {
+                        string prefix = (sig != lastSig) ? "[LIVE CHG] " : "[LIVE] ";
+                        AppendLiveLog(prefix + st.ToShortLine(fps));
+                        lastSig = sig;
+                    }
+                }
+            });
+        }
+
+        void AppendLiveLog(string line)
+        {
+            Log(line);
+            try
+            {
+                string gameDir = currentSnap != null ? currentSnap.GameDir : "";
+                if (!string.IsNullOrEmpty(gameDir))
+                {
+                    string path = Path.Combine(gameDir, "System", "scct_live_stats.log");
+                    File.AppendAllText(path, "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] " + line + Environment.NewLine, Encoding.UTF8);
+                }
+            }
+            catch { }
         }
 
         void StartParityListener()
@@ -1860,6 +2090,21 @@ namespace SCCTFirstTry
                                 string rLabel = string.IsNullOrEmpty(remoteTick) ? "OFF/v2.0.x" : (remoteTick == "1" ? "60Hz" : "35Hz");
                                 diffs.Add("TickRate Coop different (toi=" + (l.Tick60Enabled ? "60Hz" : "35Hz") + ", ami=" + rLabel + ")");
                             }
+                            string rHook = Get(r, "live_hook");
+                            if (l.GameRunning && !string.IsNullOrEmpty(rHook))
+                            {
+                                string lHook = l.LiveHooked ? "1" : "0";
+                                if (lHook != rHook)
+                                    diffs.Add("Hook enhancer live different (toi=" + (l.LiveHooked ? "OK" : "NON") + ", ami=" + (rHook == "1" ? "OK" : "NON") + ")");
+                                int rTick = 0; int.TryParse(Get(r, "live_tick"), out rTick);
+                                if (l.LiveTickHz != 0 && rTick != 0 && l.LiveTickHz != rTick)
+                                    diffs.Add("TickHz LIVE different (toi=" + l.LiveTickHz + "Hz, ami=" + rTick + "Hz)");
+                                string rDelta = Get(r, "live_delta");
+                                if (!string.IsNullOrEmpty(rDelta) && rDelta != (l.LiveDeltaPatched ? "1" : "0"))
+                                    diffs.Add("PeriodDelta LIVE different (toi=" + (l.LiveDeltaPatched ? "PD" : "OR") + ", ami=" + (rDelta == "1" ? "PD" : "OR") + ")");
+                                if (l.LiveTickHz == 0 || !l.LiveHooked)
+                                    Log("  [INFO] Ton jeu local semble non patche (SteamStub?) — clique 'Attacher + Patcher jeu ouvert'.");
+                            }
                             if (Get(r, "steam") != "1") diffs.Add("Steam n'est pas ouvert chez l'ami");
                             if (Get(r, "fw_game") != "1") diffs.Add("Pare-feu jeu non configure chez l'ami");
                             if (Get(r, "fw_enh") != "1") diffs.Add("Pare-feu enhancer non configure chez l'ami");
@@ -1949,50 +2194,7 @@ namespace SCCTFirstTry
                     bool hasFriendIp = injectUnicast && IPAddress.TryParse(friendIpStr, out friendIp);
                     await Task.Run(() =>
                     {
-                        for (int i = 0; i < 60; i++)
-                        {
-                            var procs = Process.GetProcessesByName("splintercell3");
-                            if (procs.Length > 0)
-                            {
-                                int pid = procs[0].Id;
-                                foreach (var pr in procs) { try { pr.Dispose(); } catch { } }
-
-                                bool unicastOk = !hasFriendIp;
-                                bool tickOk = !tick60;
-                                string lastUniErr = "";
-                                string lastTickErr = "";
-
-                                for (int attempt = 0; attempt < 5; attempt++)
-                                {
-                                    Thread.Sleep(attempt == 0 ? 1200 : 800);
-                                    if (hasFriendIp)
-                                        unicastOk = MemoryPatcher.InjectDirectPeer(pid, friendIp, out lastUniErr);
-                                    if (tick60)
-                                        tickOk = MemoryPatcher.PatchCoopTickRate60(pid, out lastTickErr);
-                                    if (unicastOk && tickOk && attempt >= 2) break;
-                                }
-
-                                if (hasFriendIp)
-                                {
-                                    if (unicastOk)
-                                        Log("Decouverte unicast injectee et verifiee vers " + friendIp + ":9100 (PID " + pid + ").");
-                                    else
-                                        Log("Injection unicast echouee : " + lastUniErr + " (broadcast LAN standard utilise).");
-                                }
-                                if (tick60)
-                                {
-                                    if (tickOk)
-                                        Log("Coop TickRate 60 Hz active et verifie (0x1095F1B5=0x3C + PeriodDelta 16 ms, PID " + pid + ").");
-                                    else
-                                        Log("Patch TickRate 60 Hz echoue : " + lastTickErr + " (reste en 35 Hz vanilla).");
-                                }
-                                if (unicastOk && tickOk)
-                                    SetStatus("Jeu lance" + (tick60 ? " (60 Hz)" : " (35 Hz)") + " ! En jeu : Coop -> Enhanced Coop.", AccentGreen);
-                                return;
-                            }
-                            Thread.Sleep(500);
-                        }
-                        Log("Timeout attente de splintercell3.exe pour les patchs memoire.");
+                        ApplyToStableGameProcess(enhExe, gameDir, bindIp, hasFriendIp ? friendIp : null, tick60);
                     });
                 }
             }
@@ -2000,6 +2202,104 @@ namespace SCCTFirstTry
             {
                 SetBusy(false);
             }
+        }
+
+        async Task AttachLiveAsync()
+        {
+            if (isBusy) return;
+            string gameDir = txtGameDir.Text.Trim();
+            string enhExe = Path.Combine(gameDir, Constants.EnhancerFileName);
+            if (!File.Exists(enhExe)) { Log("Clique d'abord sur 'Tout verifier / Reparer'."); return; }
+            if (!GameChecker.IsProcessRunning("splintercell3"))
+            { Log("Aucun splintercell3.exe ouvert."); return; }
+
+            var sel = cmbAdapter.SelectedItem as AdapterChoice;
+            string bindIp = sel != null ? sel.Ip : "";
+            string friendIpStr = txtFriendIp.Text.Trim();
+            bool injectUnicast = chkInjectUnicast.Checked;
+            bool tick60 = chkTick60.Checked;
+            IPAddress friendIp = null;
+            bool hasFriendIp = injectUnicast && IPAddress.TryParse(friendIpStr, out friendIp);
+
+            SetBusy(true);
+            try
+            {
+                await Task.Run(() =>
+                {
+                    ApplyToStableGameProcess(enhExe, gameDir, bindIp, hasFriendIp ? friendIp : null, tick60);
+                });
+            }
+            finally
+            {
+                SetBusy(false);
+            }
+        }
+
+        void ApplyToStableGameProcess(string enhExe, string gameDir, string bindIp, IPAddress friendIp, bool tick60)
+        {
+            int stablePid = 0;
+            int stableTicks = 0;
+            for (int i = 0; i < 60; i++)
+            {
+                var procs = Process.GetProcessesByName("splintercell3");
+                if (procs.Length > 0)
+                {
+                    int pid = procs[0].Id;
+                    foreach (var pr in procs) { try { pr.Dispose(); } catch { } }
+                    if (pid == stablePid) stableTicks++;
+                    else { stablePid = pid; stableTicks = 1; }
+                    // Attendre ~3s que le vrai PID (apres relaunch SteamStub .bind) soit stable
+                    if (stableTicks >= 6) break;
+                }
+                else
+                {
+                    stablePid = 0; stableTicks = 0;
+                }
+                Thread.Sleep(500);
+            }
+
+            if (stablePid == 0)
+            {
+                Log("Timeout attente de splintercell3.exe stable.");
+                return;
+            }
+
+            var pre = MemoryPatcher.ReadLiveStats(stablePid);
+            if (!pre.Hooked || !IsEnhancerRunning())
+            {
+                string attachArgs = "--lan --attach --pid " + stablePid + " --resync --game-dir \"" + gameDir + "\"";
+                if (!string.IsNullOrEmpty(bindIp)) attachArgs += " --bind-ip " + bindIp;
+                Log("Hook enhancer absent sur PID " + stablePid + " (relaunch SteamStub?) -> attachement : " + attachArgs);
+                StartEnhancerBackground(enhExe, attachArgs, gameDir);
+                Thread.Sleep(2200);
+            }
+
+            bool unicastOk = (friendIp == null);
+            bool tickOk = !tick60;
+            string lastUniErr = "";
+            string lastTickErr = "";
+            for (int attempt = 0; attempt < 5; attempt++)
+            {
+                Thread.Sleep(attempt == 0 ? 500 : 700);
+                if (friendIp != null)
+                    unicastOk = MemoryPatcher.InjectDirectPeer(stablePid, friendIp, out lastUniErr);
+                if (tick60)
+                    tickOk = MemoryPatcher.PatchCoopTickRate60(stablePid, out lastTickErr);
+                if (unicastOk && tickOk && attempt >= 1) break;
+            }
+
+            Thread.Sleep(1500);
+            var post = MemoryPatcher.ReadLiveStats(stablePid);
+            if (friendIp != null && !unicastOk)
+                Log("Injection unicast echouee : " + lastUniErr);
+            if (tick60 && !tickOk)
+                Log("Patch TickRate 60 Hz echoue : " + lastTickErr);
+
+            AppendLiveLog("[VERIF POST-PATCH] " + post.ToShortLine(0));
+            if (post.Hooked && (friendIp == null || post.CaveEnabled) && (!tick60 || (post.TickHz == 60 && post.DeltaPatched)))
+                SetStatus("PRET LIVE (PID " + stablePid + ", hook OK" + (tick60 ? ", 60 Hz" : ", 35 Hz") + ") — Coop -> Enhanced Coop !", AccentGreen);
+            else
+                SetStatus("Verification incomplete sur PID " + stablePid + " (voir log).", WarnAmber);
         }
 
         void LaunchOnlineMode(bool isHost)
