@@ -1,47 +1,27 @@
-# SCCT Co-op First Try (v2.0.0)
+# SCCT Co-op First Try (v3.0.0 — Clean)
 
-Client Windows autonome (WinForms, x86, zéro dépendance externe) pour préparer, vérifier et lancer la campagne solo en coop de **Splinter Cell: Chaos Theory** en *first try*, en orchestrant [`scct_enhanced_coop`](https://github.com/sholtrop/scct_enhanced_coop) `v1.3.0` et un profil **Ultra-Stable Co-op** pour la DLL de [`SCCT-Repack`](https://github.com/dwojtasik/SCCT-Repack) `v2.1.0`.
+Client Windows autonome (WinForms, x86, zéro dépendance) pour jouer la campagne solo de **Splinter Cell: Chaos Theory** en coop proprement sur **Radmin VPN / WireGuard / LAN**, en pilotant [`scct_enhanced_coop`](https://github.com/sholtrop/scct_enhanced_coop) `v1.3.0`.
 
-## Fonctionnalités
+## Pourquoi la v3.0.0 (Clean) ?
 
-- **Auto-détection du jeu** (Steam / GOG / registre Steam).
-- **Installation et vérification de `scct_coop_enhancer-1.3.0.exe`** (téléchargement atomique `.tmp` + **SHA-256 épinglé**).
-- **Désactivation sans perte** d’`EnhancedSCCT` (`dinput8.dll`, `plugins`, `Enhanced`) et des restes audio (`dsound.dll`, `dsoal-aldrv.dll`, `alsoft.ini`) vers `_EnhancedSCCT_backup\System`, avec bouton **Restaurer EnhancedSCCT**.
-- **Pare-feu Windows automatisé** (via l’API COM `HNetCfg.FwPolicy2`, élévation UAC uniquement si besoin) pour `splintercell3.exe`, `scct_coop_enhancer-1.3.0.exe` et `SCCTFirstTry.exe`.
-- **Test de parité en direct avec ton ami** sur **UDP `9106`** *avant* de lancer le jeu :
-  - version du mod, hash SHA-256 de `scct_coop_enhancer-1.3.0.exe`, des cartes `*_COOP.scl`, de `Echelon.u`, `Engine.u` et `splintercell3.exe.bak` (ou `.prelaa.bak`),
-  - absence d’`EnhancedSCCT`, Steam lancé, pare-feu OK, flag **LAA 4 Go**, état `AVIFIL32.dll` et clés risquées de `Remaster.ini`.
-- **Support WireGuard / VPN L3** : sélection automatique de la carte réseau (`WireGuard`, `Radmin`, `ZeroTier`, `Tailscale`, `Hamachi`) + **injection unicast UDP `9100`** vérifiée par relecture mémoire (`ReadProcessMemory` avec retries) pour contourner l’absence de broadcast L2.
-- **Anti-crash `Remaster 2.1.0` & mémoire 32-bit** :
-  - bouton **Remaster ON/OFF** (`AVIFIL32.dll` ↔ `AVIFIL32.dll.disabled`),
-  - bouton **Preset Remaster Ultra-Stable Co-op** (`Remaster_SafeCoop.ini`, réduit l’overhead VRAM de ~180–270 Mo à ~30–50 Mo et coupe le double affichage des dialogues / options gameplay risquées),
-  - bouton **Basculer LAA 4 Go** (bit PE `0x0020` sur `splintercell3.exe` et `.bak`, avec sauvegarde `.prelaa.bak`).
-- **Secours Code ami** (`--host` / `--join`) intégré.
+Cette refonte supprime tout ce qui créait des désynchronisations en début de mission :
 
-## Utilisation rapide
+- **Zéro conflit `Remaster 2.1.0` (`AVIFIL32.dll`)** : automatiquement sauvegardé hors de `System\` (avec `Remaster.ini` et `System\Localization\`) pour éviter ses hooks `ULevel::Tick` / `Actor::Tick` / `_controlfp(_PC_53)` et les clés `<?INT?...?>`.
+- **Exécutable stock propre** : retire le flag LAA (`0x0020`) et restaure `splintercell3.exe.bak` d’origine pour garantir 100 % de parité binaire et un `--restore` propre.
+- **Un seul bouton intelligent `3. LANCER / ATTACHER LE COOP`** : lance le jeu via `scct_coop_enhancer-1.3.0.exe --lan --resync --bind-ip <IP>`, ou s’attache automatiquement (`--attach --pid`) si le jeu a déjà été lancé par Steam. Vérifie ensuite en mémoire que les **3 hooks critiques** (`TraceCmp`, `SoundWait`, `SpeechWait`) et `BindIP` sont actifs.
+- **Parité UDP `9106` toujours fraîche** : rafraîchit l’état live à chaque ping (`live_hooks`, `live_bind`, `live_tick`, `live_delta`, `remaster_on`, `laa`, `audio_lang` depuis `Settings.ini`).
+- **Config mémorisée (`SCCTFirstTry.cfg`)** : sauvegarde l’IP de votre ami, la carte réseau et vos options (plus de retour à `10.8.0.3`), et bloque l’injection unicast si l’IP ami n’est pas sur le même réseau VPN.
+- **Option `Coop 60 Hz` propre (désactivée par défaut)** : démarre en **35 Hz vanilla** pour garantir le premier lancement, et permet d’activer le débridage mémoire **60 Hz (`PeriodDelta`)** ensemble une fois validé.
+- **Journal temps réel** : écrit `System\scct_live_stats.log` (remis à neuf à chaque session) et signale automatiquement tout `System\scct_desync_dump*.txt`.
 
-1. Téléchargez `SCCTFirstTry.exe` depuis la dernière [Release](../../releases/latest) sur les deux PC (Windows 10/11).
-2. *(Optionnel — visuels Remaster 2.1.0 compatibles coop)* : récupérez `remaster_patch_exe.exe` depuis [`dwojtasik/SCCT-Repack 2.1.0`](https://github.com/dwojtasik/SCCT-Repack/releases/tag/2.1.0) pour générer `System\AVIFIL32.dll`, puis copiez [`Remaster_SafeCoop.ini`](./Remaster_SafeCoop.ini) en `System\Remaster.ini`. *(Ne pas installer `UMD_Remastered.zip` UMD3 ni `EnhancedSCCT` dans le dossier coop : `scct_enhanced_coop v1.3.0` ne lit que le format UMD v1.)*
-3. Ouvrez **Steam** sur les deux PC.
-4. Lancez **`SCCTFirstTry.exe`** → cliquez sur **Tout vérifier / Réparer** (et **Basculer LAA 4 Go** sur les deux PC).
-5. Saisissez l’IP VPN/LAN de votre ami → cliquez sur **Tester mon ami (parité)** jusqu’au vert, puis sur **LANCER LE COOP (LAN / VPN)**.
-6. En jeu : **Coop → Enhanced Coop** (descendez en bas de la liste des missions pour la campagne solo).
+## Utilisation en 3 étapes (les 2 joueurs)
 
-### Précautions connues
-
-- Bloquez tous les deux le jeu à **60 FPS** (pilote GPU ou RivaTuner).
-- Désactivez les overlays D3D9 tiers (ReShade, Radeon Overlay, MSI Afterburner OSD).
-- Évitez de recharger une **quicksave après redémarrage** du jeu (issue ouverte côté `scct_enhanced_coop`).
-
-## Tunnel WireGuard VPS (optionnel)
-
-Le script [`setup-vps-wireguard.sh`](./setup-vps-wireguard.sh) configure un réseau privé `10.8.0.0/24` (`MTU = 1380`) sur un VPS Ubuntu/Debian entre deux PC (`10.8.0.2` et `10.8.0.3`), sans router Internet par le VPS :
-
-```bash
-sudo bash setup-vps-wireguard.sh
-```
-
-Transférez ensuite `pc-enzo.conf` et `pc-ami.conf` par un canal sécurisé (ils contiennent vos clés privées).
+1. Téléchargez **`SCCTFirstTry.exe`** depuis la [dernière Release](../../releases/latest) et placez-le dans le dossier racine de *Splinter Cell: Chaos Theory*.
+2. Ouvrez **Steam** et votre VPN (**Radmin VPN**, WireGuard, ZeroTier ou Tailscale).
+3. Lancez **`SCCTFirstTry.exe`** :
+   - **Étape 1** : cliquez sur **`1. Preparer / Reparer (Clean)`** (validez l’UAC pare-feu si demandé).
+   - **Étape 2** : saisissez l’**IP VPN de votre ami** → cliquez sur **`2. Tester parite (ami)`** jusqu’au vert.
+   - **Étape 3** : cliquez sur **`3. LANCER / ATTACHER LE COOP`** *(ne lancez pas le jeu depuis Steam)*. Attendez **`PRET LIVE (hooks 3/3 OK)`**, puis allez dans **Coop → Enhanced Coop** *(descendez en bas de la liste pour les missions solo)*.
 
 ## Compiler depuis les sources
 
@@ -51,10 +31,9 @@ Sur Windows (utilise le compilateur `csc.exe` .NET Framework 4.x intégré, zér
 build.bat
 ```
 
-## Crédits & projets tiers
+## Crédits
 
-- [`sholtrop/scct_enhanced_coop`](https://github.com/sholtrop/scct_enhanced_coop) (v1.3.0) — mod coop campagne solo et hooks réseau/resync.
-- [`dwojtasik/SCCT-Repack`](https://github.com/dwojtasik/SCCT-Repack) (v2.1.0) — DLL graphique `Remaster` (`AVIFIL32.dll`).
-- [`Joshhhuaaa/EnhancedSCCT`](https://github.com/Joshhhuaaa/EnhancedSCCT) — patch communautaire (sauvegardé/désactivé automatiquement lors d’une session `scct_enhanced_coop`).
+- [`sholtrop/scct_enhanced_coop`](https://github.com/sholtrop/scct_enhanced_coop) (`v1.3.0`) — cartes solo en coop et hooks réseau/resync.
+- [`Joshhhuaaa/EnhancedSCCT`](https://github.com/Joshhhuaaa/EnhancedSCCT) — patch communautaire (sauvegardé/restaurable via `Restaurer backups`) et formule `PeriodDelta` (`CoopNetSync`).
 
 > Aucun fichier propriétaire de *Splinter Cell: Chaos Theory* n’est redistribué dans ce dépôt.
