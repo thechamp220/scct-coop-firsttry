@@ -24,8 +24,23 @@ if ! [[ "$VPS_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
   echo "IP publique invalide ou introuvable ('$VPS_IP'). Relance avec: VPS_IP=x.x.x.x bash $0"
   exit 1
 fi
+IFS='.' read -r o1 o2 o3 o4 <<<"$VPS_IP"
+for o in "$o1" "$o2" "$o3" "$o4"; do
+  if ! [[ "$o" =~ ^(0|[1-9][0-9]*)$ ]] || [ "$o" -gt 255 ]; then
+    echo "Octet IPv4 invalide dans '$VPS_IP'."
+    exit 1
+  fi
+done
+if [[ "$VPS_IP" =~ ^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[0-1])\.) ]]; then
+  echo "IP detectee privee/locale ('$VPS_IP'). Relance avec ton IP publique: VPS_IP=x.x.x.x bash $0"
+  exit 1
+fi
 if ! [[ "$WG_PORT" =~ ^[0-9]+$ ]] || [ "$WG_PORT" -lt 1 ] || [ "$WG_PORT" -gt 65535 ]; then
   echo "Port UDP invalide ('$WG_PORT')."
+  exit 1
+fi
+if ip route show 10.8.0.0/24 2>/dev/null | grep -Evq 'dev wg0([[:space:]]|$)'; then
+  echo "Attention : une route 10.8.0.0/24 existe deja hors wg0. Verifie 'ip route' avant d'ecraser."
   exit 1
 fi
 echo "    IP VPS: $VPS_IP (port UDP $WG_PORT)"
@@ -47,10 +62,17 @@ net.ipv4.ip_forward = 1
 EOF
 sysctl -p /etc/sysctl.d/99-scct-wg.conf >/dev/null
 
+TS="$(date +%Y%m%d%H%M%S)"
 if [ -f /etc/wireguard/wg0.conf ]; then
-  cp -f /etc/wireguard/wg0.conf "/etc/wireguard/wg0.conf.bak.$(date +%Y%m%d%H%M%S)"
+  cp -f /etc/wireguard/wg0.conf "/etc/wireguard/wg0.conf.bak.${TS}"
   echo "    Sauvegarde de l'ancien wg0.conf creee."
 fi
+for f in pc-enzo.conf pc-ami.conf; do
+  if [ -f "${OUT_DIR}/${f}" ]; then
+    cp -f "${OUT_DIR}/${f}" "${OUT_DIR}/${f}.bak.${TS}"
+    echo "    Sauvegarde de l'ancien ${f} creee."
+  fi
+done
 
 cat >/etc/wireguard/wg0.conf <<EOF
 [Interface]
