@@ -653,8 +653,7 @@ namespace SCCTFirstTry
                     && IniAuditOk
                     && SteamRunning
                     && FirewallGameOk
-                    && FirewallEnhancerOk
-                    && FirewallSelfOk;
+                    && FirewallEnhancerOk;
             }
         }
 
@@ -2818,9 +2817,9 @@ namespace SCCTFirstTry
                             {
                                 DateTime now = DateTime.UtcNow;
                                 string srcKey = ep.Address.ToString();
-                                if ((now - lastGlobalPing).TotalMilliseconds < 150) continue;
+                                if ((now - lastGlobalPing).TotalMilliseconds < 80) continue;
                                 DateTime prevIp;
-                                if (lastPingByIp.TryGetValue(srcKey, out prevIp) && (now - prevIp).TotalMilliseconds < 400) continue;
+                                if (lastPingByIp.TryGetValue(srcKey, out prevIp) && (now - prevIp).TotalMilliseconds < 150) continue;
                                 if (lastPingByIp.Count > 64) lastPingByIp.Clear();
                                 lastGlobalPing = now;
                                 lastPingByIp[srcKey] = now;
@@ -3129,13 +3128,21 @@ namespace SCCTFirstTry
                         byte[] req = Encoding.UTF8.GetBytes(payload);
                         var targetEp = new IPEndPoint(peerIp, ports[0]);
                         var sw = Stopwatch.StartNew();
+                        int sentCount = 1;
+                        long lastSendMs = 0;
                         cli.Send(req, req.Length, targetEp);
 
                         var rem = new IPEndPoint(IPAddress.Any, 0);
                         while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
                         {
+                            if (sentCount < 3 && (sw.ElapsedMilliseconds - lastSendMs) >= 900)
+                            {
+                                try { cli.Send(req, req.Length, targetEp); } catch { }
+                                lastSendMs = sw.ElapsedMilliseconds;
+                                sentCount++;
+                            }
                             int remain = Math.Max(50, timeoutMs - (int)sw.ElapsedMilliseconds);
-                            cli.Client.ReceiveTimeout = Math.Min(remain, 1000);
+                            cli.Client.ReceiveTimeout = Math.Min(remain, 450);
                             try
                             {
                                 byte[] pkt = cli.Receive(ref rem);
@@ -3488,7 +3495,8 @@ namespace SCCTFirstTry
                     if (l.ExeLaaEnabled) res.LocalBlockers.Add("Flag LAA actif sur ton PC !");
                     if (!l.IniAuditOk) res.LocalBlockers.Add("Config INI jeu non normalisee sur ton PC !");
                     if (!l.SteamRunning) res.LocalBlockers.Add("Steam ferme sur ton PC !");
-                    if (!l.FirewallGameOk || !l.FirewallEnhancerOk || !l.FirewallSelfOk) res.LocalBlockers.Add("Pare-feu Windows incomplet sur ton PC !");
+                    if (!l.FirewallGameOk || !l.FirewallEnhancerOk) res.LocalBlockers.Add("Pare-feu Windows jeu/enhancer incomplet sur ton PC !");
+                    if (!l.FirewallSelfOk) res.Infos.Add("Regle pare-feu SCCTFirstTry.exe absente (non bloquant si Ports UDP 4/4 OK).");
                 }
                 return res;
             }
@@ -3648,9 +3656,9 @@ namespace SCCTFirstTry
                 if (!l.FirewallEnhancerOk) res.LocalBlockers.Add("Pare-feu enhancer KO sur ton PC !");
                 if (Get(r, "fw_game") != "1") res.RemoteBlockers.Add("Pare-feu jeu KO chez l'ami !");
                 if (Get(r, "fw_enh") != "1") res.RemoteBlockers.Add("Pare-feu enhancer KO chez l'ami !");
-                if (!l.FirewallSelfOk) res.LocalBlockers.Add("Pare-feu parite UDP 9106 manquant sur ton PC — clique 1. Preparer !");
-                if (!r.ContainsKey("fw_self") || Get(r, "fw_self") != "1")
-                    res.RemoteBlockers.Add("Pare-feu parite UDP 9106 manquant chez l'ami !");
+                if (!l.FirewallSelfOk) res.Infos.Add("Regle pare-feu SCCTFirstTry.exe absente sur ton PC (non bloquant si Ports UDP 4/4 OK).");
+                if (r.ContainsKey("fw_self") && Get(r, "fw_self") != "1")
+                    res.Infos.Add("Regle pare-feu SCCTFirstTry.exe absente chez l'ami (non bloquant si Ports UDP 4/4 OK).");
 
                 if (l.FirewallPublicActive)
                     res.Infos.Add("Profil reseau Windows 'Public' actif sur ton PC : verifie que les ports Radmin passent.");
@@ -5144,6 +5152,7 @@ namespace SCCTFirstTry
                 while (serverRunning && !cts.IsCancellationRequested)
                 {
                     if (cts.Token.WaitHandle.WaitOne(3000)) break;
+                    if (Interlocked.CompareExchange(ref busyFlag, 0, 0) != 0) continue;
                     try
                     {
                         string fIpStr = (currentFriendIp ?? "").Trim();
@@ -5591,9 +5600,9 @@ namespace SCCTFirstTry
                         bool iniOk = IniAuditHelper.Normalize(gameDir, wsfNow, true, Log, out iniErr);
                         if (!iniOk) Log("[WARN] Normalisation INI : " + iniErr);
 
-                        // 7. Regles pare-feu Windows (jeu, enhancer, client) + elevation UAC si INI ProgramData protege
+                        // 7. Regles pare-feu Windows (jeu, enhancer) + elevation UAC uniquement si jeu/enhancer/INI manquent
                         var fw = GameChecker.CollectSnapshot(gameDir, true);
-                        bool needElev = (!fw.FirewallGameOk && File.Exists(exePath)) || !fw.FirewallEnhancerOk || !fw.FirewallSelfOk || !iniOk;
+                        bool needElev = (!fw.FirewallGameOk && File.Exists(exePath)) || !fw.FirewallEnhancerOk || !iniOk;
                         if (needElev)
                         {
                             Log("Configuration du pare-feu Windows / INI admin...");
@@ -5606,11 +5615,18 @@ namespace SCCTFirstTry
                             }
                             else
                             {
-                                var psi = new ProcessStartInfo(Application.ExecutablePath, "--fix-firewall \"" + gameDir + "\"") { Verb = "runas", UseShellExecute = true };
-                                using (var p = Process.Start(psi))
+                                try
                                 {
-                                    if (p != null && p.WaitForExit(30000) && p.ExitCode == 0) Log("Regles pare-feu + INI appliques via UAC.");
-                                    else Log("UAC refuse ou echoue.");
+                                    var psi = new ProcessStartInfo(Application.ExecutablePath, "--fix-firewall \"" + gameDir + "\"") { Verb = "runas", UseShellExecute = true };
+                                    using (var p = Process.Start(psi))
+                                    {
+                                        if (p != null && p.WaitForExit(30000) && p.ExitCode == 0) Log("Regles pare-feu + INI appliques via UAC.");
+                                        else Log("UAC refuse ou echoue.");
+                                    }
+                                }
+                                catch (System.ComponentModel.Win32Exception)
+                                {
+                                    Log("UAC annule par l'utilisateur — les regles pare-feu jeu/enhancer existantes sont conservees.");
                                 }
                             }
                         }
