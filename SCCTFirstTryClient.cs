@@ -331,31 +331,51 @@ namespace SCCTFirstTry
 
     static class RadminHelper
     {
+        public static bool TryParseStrictIpv4(string ipStr, out IPAddress ip)
+        {
+            ip = null;
+            if (string.IsNullOrEmpty(ipStr)) return false;
+            string s = ipStr.Trim();
+            string[] parts = s.Split('.');
+            if (parts.Length != 4) return false;
+            byte[] bytes = new byte[4];
+            for (int i = 0; i < 4; i++)
+            {
+                string part = parts[i];
+                if (part.Length < 1 || part.Length > 3) return false;
+                int val = 0;
+                for (int j = 0; j < part.Length; j++)
+                {
+                    char c = part[j];
+                    if (c < '0' || c > '9') return false;
+                    val = val * 10 + (c - '0');
+                }
+                if (val < 0 || val > 255) return false;
+                bytes[i] = (byte)val;
+            }
+            ip = new IPAddress(bytes);
+            return true;
+        }
+
         public static string CanonicalIp(string ipStr)
         {
-            if (string.IsNullOrEmpty(ipStr)) return "";
             IPAddress ip;
-            if (!IPAddress.TryParse(ipStr.Trim(), out ip)) return "";
-            if (ip.AddressFamily != AddressFamily.InterNetwork) return "";
+            if (!TryParseStrictIpv4(ipStr, out ip)) return "";
             return ip.ToString();
         }
 
         public static bool IsRadminIp(string ipStr)
         {
-            if (string.IsNullOrEmpty(ipStr)) return false;
             IPAddress ip;
-            if (!IPAddress.TryParse(ipStr.Trim(), out ip)) return false;
-            if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            if (!TryParseStrictIpv4(ipStr, out ip)) return false;
             byte[] b = ip.GetAddressBytes();
             return b.Length == 4 && b[0] == 26;
         }
 
         public static bool IsPrivateLanIp(string ipStr)
         {
-            if (string.IsNullOrEmpty(ipStr)) return false;
             IPAddress ip;
-            if (!IPAddress.TryParse(ipStr.Trim(), out ip)) return false;
-            if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            if (!TryParseStrictIpv4(ipStr, out ip)) return false;
             byte[] b = ip.GetAddressBytes();
             if (b.Length != 4) return false;
             if (b[0] == 192 && b[1] == 168) return true;
@@ -1725,7 +1745,7 @@ namespace SCCTFirstTry
             return string.Join(eol, lines.ToArray());
         }
 
-        static void AuditSingleGameIni(string path, string label, bool wsfInstalled, List<string> issues)
+        internal static void AuditSingleGameIni(string path, string label, bool wsfInstalled, bool checkStartupFullscreen, List<string> issues)
         {
             string raw;
             try { raw = File.ReadAllText(path, Encoding.UTF8); }
@@ -1748,10 +1768,13 @@ namespace SCCTFirstTry
             if (string.IsNullOrEmpty(useFs) || !useFs.Equals("False", StringComparison.OrdinalIgnoreCase))
                 issues.Add(label + ": UseFullscreen=" + (string.IsNullOrEmpty(useFs) ? "absent" : useFs) + " (requis False)");
 
-            string wantStartupFs = wsfInstalled ? "False" : "True";
-            string startupFs = ReadIniValue(raw, "WinDrv.WindowsClient", "StartupFullscreen");
-            if (string.IsNullOrEmpty(startupFs) || !startupFs.Equals(wantStartupFs, StringComparison.OrdinalIgnoreCase))
-                issues.Add(label + ": StartupFullscreen=" + (string.IsNullOrEmpty(startupFs) ? "absent" : startupFs) + " (attendu " + wantStartupFs + (wsfInstalled ? " avec WSF" : " sans WSF") + ")");
+            if (checkStartupFullscreen)
+            {
+                string wantStartupFs = wsfInstalled ? "False" : "True";
+                string startupFs = ReadIniValue(raw, "WinDrv.WindowsClient", "StartupFullscreen");
+                if (string.IsNullOrEmpty(startupFs) || !startupFs.Equals(wantStartupFs, StringComparison.OrdinalIgnoreCase))
+                    issues.Add(label + ": StartupFullscreen=" + (string.IsNullOrEmpty(startupFs) ? "absent" : startupFs) + " (attendu " + wantStartupFs + (wsfInstalled ? " avec WSF" : " sans WSF") + ")");
+            }
         }
 
         public static IniAuditResult Audit(string gameDir, bool wsfInstalled, bool wsfBorderless, bool includeProgramData)
@@ -1769,13 +1792,13 @@ namespace SCCTFirstTry
             if (!File.Exists(mainIni))
                 res.Issues.Add("System\\SplinterCell3.ini absent");
             else
-                AuditSingleGameIni(mainIni, "System\\SplinterCell3.ini", wsfInstalled, res.Issues);
+                AuditSingleGameIni(mainIni, "System\\SplinterCell3.ini", wsfInstalled, true, res.Issues);
 
             if (includeProgramData)
             {
                 string pdIni = GetProgramDataIniPath();
                 if (!string.IsNullOrEmpty(pdIni) && File.Exists(pdIni))
-                    AuditSingleGameIni(pdIni, "ProgramData\\SplinterCell3.ini", wsfInstalled, res.Issues);
+                    AuditSingleGameIni(pdIni, "ProgramData\\SplinterCell3.ini", wsfInstalled, !wsfInstalled, res.Issues);
             }
 
             string settingsIni = Path.Combine(sysDir, "Settings.ini");
@@ -1807,7 +1830,7 @@ namespace SCCTFirstTry
             return new KeyValuePair<string, KeyValuePair<string, string>>(section, new KeyValuePair<string, string>(key, value));
         }
 
-        static bool NormalizeSingleGameIni(string path, string backupDir, bool wsfInstalled, bool allowAccessDeniedWarn, Action<string> log, out string error)
+        static bool NormalizeSingleGameIni(string path, string backupDir, bool wsfInstalled, bool setStartupFullscreen, bool allowAccessDeniedWarn, Action<string> log, out string error)
         {
             error = "";
             if (!File.Exists(path)) return true;
@@ -1831,7 +1854,8 @@ namespace SCCTFirstTry
             updates.Add(MakeRule("TRANSPORT_INBOUND", "USE_EMULATOR", "false"));
             updates.Add(MakeRule("TRANSPORT_OUTBOUND", "USE_EMULATOR", "false"));
             updates.Add(MakeRule("D3DDrv.D3DRenderDevice", "UseFullscreen", "False"));
-            updates.Add(MakeRule("WinDrv.WindowsClient", "StartupFullscreen", wsfInstalled ? "False" : "True"));
+            if (setStartupFullscreen)
+                updates.Add(MakeRule("WinDrv.WindowsClient", "StartupFullscreen", wsfInstalled ? "False" : "True"));
 
             int changed;
             string patched = SetIniValues(raw, updates, out changed);
@@ -1872,13 +1896,18 @@ namespace SCCTFirstTry
 
         public static bool Normalize(string gameDir, bool wsfInstalled, bool includeProgramData, Action<string> log, out string error)
         {
+            return NormalizeInternal(gameDir, wsfInstalled, includeProgramData, true, log, out error);
+        }
+
+        internal static bool NormalizeInternal(string gameDir, bool wsfInstalled, bool includeProgramData, bool checkRunningGame, Action<string> log, out string error)
+        {
             error = "";
             if (string.IsNullOrEmpty(gameDir) || !Directory.Exists(gameDir))
             {
                 error = "Dossier du jeu invalide.";
                 return false;
             }
-            if (GameChecker.IsProcessRunning("splintercell3"))
+            if (checkRunningGame && GameChecker.IsProcessRunning("splintercell3"))
             {
                 error = "Ferme splintercell3.exe avant de normaliser les fichiers INI.";
                 return false;
@@ -1889,7 +1918,7 @@ namespace SCCTFirstTry
             string bakSys = Path.Combine(gameDir, "_Ini_backup", "System");
             string bakPd = Path.Combine(gameDir, "_Ini_backup", "ProgramData");
 
-            if (!NormalizeSingleGameIni(mainIni, bakSys, wsfInstalled, false, log, out error))
+            if (!NormalizeSingleGameIni(mainIni, bakSys, wsfInstalled, true, false, log, out error))
                 return false;
 
             if (includeProgramData)
@@ -1898,7 +1927,7 @@ namespace SCCTFirstTry
                 if (!string.IsNullOrEmpty(pdIni) && File.Exists(pdIni))
                 {
                     string pdErr;
-                    if (!NormalizeSingleGameIni(pdIni, bakPd, wsfInstalled, false, log, out pdErr))
+                    if (!NormalizeSingleGameIni(pdIni, bakPd, wsfInstalled, !wsfInstalled, false, log, out pdErr))
                     {
                         error = "ProgramData INI (elevation admin UAC requise ?) : " + pdErr;
                         return false;
@@ -5046,6 +5075,11 @@ namespace SCCTFirstTry
                     lblRoleGuide.Text = guide;
                     lblRoleGuide.ForeColor = guideCol;
                 }
+                if (eval.Parity2Of2Ready && lblStatus != null && !lblStatus.IsDisposed && lblStatus.Text != null && lblStatus.Text.StartsWith("PARITE BLOQUEE"))
+                {
+                    lblStatus.Text = "PARITE 2/2 PRETE — passe a l'etape 3 !";
+                    lblStatus.ForeColor = AccentGreen;
+                }
             });
         }
 
@@ -5157,7 +5191,7 @@ namespace SCCTFirstTry
                     {
                         string fIpStr = (currentFriendIp ?? "").Trim();
                         IPAddress fIp;
-                        if (string.IsNullOrEmpty(fIpStr) || !IPAddress.TryParse(fIpStr, out fIp))
+                        if (string.IsNullOrEmpty(fIpStr) || !RadminHelper.TryParseStrictIpv4(fIpStr, out fIp))
                         {
                             UpdateRoleGuideAndBanner();
                             continue;
@@ -5165,7 +5199,7 @@ namespace SCCTFirstTry
                         if (parityNode == null) continue;
 
                         IPAddress bindIp = null;
-                        if (!string.IsNullOrEmpty(selectedAdapterIp)) IPAddress.TryParse(selectedAdapterIp, out bindIp);
+                        if (!string.IsNullOrEmpty(selectedAdapterIp)) RadminHelper.TryParseStrictIpv4(selectedAdapterIp, out bindIp);
                         if (bindIp != null && !RadminHelper.IsRadminIp(selectedAdapterIp) && GameChecker.IsProcessRunning("splintercell3"))
                         {
                             if (!radminAlertActive)
@@ -5723,7 +5757,7 @@ namespace SCCTFirstTry
             SaveConfigFromUi();
             string ipStr = txtFriendIp.Text.Trim();
             IPAddress ip;
-            if (!IPAddress.TryParse(ipStr, out ip))
+            if (!RadminHelper.TryParseStrictIpv4(ipStr, out ip))
             {
                 Log("Entre d'abord l'IP Radmin VPN de ton ami (26.x.x.x).");
                 SetStatus("IP ami manquante ou invalide.", WarnAmber);
@@ -5734,7 +5768,7 @@ namespace SCCTFirstTry
                 Log("[ATTENTION] L'IP ami (" + ipStr + ") n'est pas une IP Radmin VPN (26.x.x.x) !");
 
             IPAddress bindIp = null;
-            if (!string.IsNullOrEmpty(selectedAdapterIp)) IPAddress.TryParse(selectedAdapterIp, out bindIp);
+            if (!string.IsNullOrEmpty(selectedAdapterIp)) RadminHelper.TryParseStrictIpv4(selectedAdapterIp, out bindIp);
             if (bindIp == null || !RadminHelper.IsRadminIp(selectedAdapterIp))
                 Log("[ATTENTION] Ta carte selectionnee (" + selectedAdapterIp + ") n'est pas Radmin VPN (26.x.x.x) !");
 
@@ -5908,11 +5942,11 @@ namespace SCCTFirstTry
                 var sel = cmbAdapter.SelectedItem as AdapterChoice;
                 string bindIpStr = RadminHelper.CanonicalIp(sel != null ? sel.Ip : "");
                 IPAddress bindIp = null;
-                IPAddress.TryParse(bindIpStr, out bindIp);
+                RadminHelper.TryParseStrictIpv4(bindIpStr, out bindIp);
 
                 string friendIpStr = RadminHelper.CanonicalIp(txtFriendIp.Text.Trim());
                 IPAddress friendIp = null;
-                bool injectUnicast = chkInjectUnicast.Checked && IPAddress.TryParse(friendIpStr, out friendIp);
+                bool injectUnicast = chkInjectUnicast.Checked && RadminHelper.TryParseStrictIpv4(friendIpStr, out friendIp);
                 if (injectUnicast && bindIp != null && !GameChecker.SameVpnFamily(bindIp, friendIp))
                 {
                     Log("[ATTENTION] IP ami (" + friendIpStr + ") != reseau de ta carte (" + bindIpStr + ") -> injection unicast ignoree !");
@@ -6688,7 +6722,7 @@ namespace SCCTFirstTry
                 Check("Audit INI detecte anomalies (MAXFPS/USE_EMULATOR/Fullscreen/WSF)", !auditBefore.Ok && auditBefore.Issues.Count >= 4, auditBefore.Summary);
 
                 string normErr;
-                bool normOk = IniAuditHelper.Normalize(tmpRoot, true, false, null, out normErr);
+                bool normOk = IniAuditHelper.NormalizeInternal(tmpRoot, true, false, false, null, out normErr);
                 Check("Normalisation INI (avec WSF) reussie", normOk, normErr);
 
                 string afterRaw = File.ReadAllText(Path.Combine(sys, "SplinterCell3.ini"), Encoding.UTF8);
@@ -6702,9 +6736,25 @@ namespace SCCTFirstTry
                 Check("Re-audit INI apres normalisation (avec WSF) => OK", wsfBorderAfter && auditAfter.Ok, auditAfter.Summary);
 
                 // Cas sans WSF : StartupFullscreen doit devenir True
-                bool normNoWsf = IniAuditHelper.Normalize(tmpRoot, false, false, null, out normErr);
+                bool normNoWsf = IniAuditHelper.NormalizeInternal(tmpRoot, false, false, false, null, out normErr);
                 var auditNoWsf = IniAuditHelper.Audit(tmpRoot, false, false, false);
                 Check("Normalisation INI sans WSF => StartupFullscreen=True & OK", normNoWsf && auditNoWsf.Ok, auditNoWsf.Summary);
+
+                // Cas ProgramData apres lancement du jeu avec WSF : StartupFullscreen=True est ignore (non bloquant)
+                string pdSimPath = Path.Combine(sys, "ProgramDataSim.ini");
+                File.WriteAllText(pdSimPath,
+                    "[WinDrv.WindowsClient]\r\nStartupFullscreen=True\r\n" +
+                    "[D3DDrv.D3DRenderDevice]\r\nUseFullscreen=False\r\n" +
+                    "[SIMULATION]\r\nMAXFPS=60\r\n", Encoding.UTF8);
+                var pdIssues = new List<string>();
+                IniAuditHelper.AuditSingleGameIni(pdSimPath, "ProgramData\\SplinterCell3.ini", true, false, pdIssues);
+                Check("Audit ProgramData avec WSF ignore StartupFullscreen=True", pdIssues.Count == 0, string.Join(" ; ", pdIssues.ToArray()));
+
+                // IPv4 stricte (rejet des saisies partielles type '2' -> 0.0.0.2)
+                Check("StrictIPv4 rejette '2'", RadminHelper.CanonicalIp("2") == "", RadminHelper.CanonicalIp("2"));
+                Check("StrictIPv4 rejette '26.249'", RadminHelper.CanonicalIp("26.249") == "", RadminHelper.CanonicalIp("26.249"));
+                Check("StrictIPv4 canonicalise '26.10.0.02'", RadminHelper.CanonicalIp("26.10.0.02") == "26.10.0.2", RadminHelper.CanonicalIp("26.10.0.02"));
+                Check("StrictIPv4 IsRadminIp('26') == false", !RadminHelper.IsRadminIp("26"), "");
             }
             finally
             {
