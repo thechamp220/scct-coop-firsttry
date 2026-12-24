@@ -3477,7 +3477,19 @@ namespace SCCTFirstTry
             {
                 res.PeerConnected = false;
                 if (l == null || !l.GameFound) res.LocalBlockers.Add("Dossier du jeu introuvable de ton cote !");
-                if (l != null && !l.RadminOk) res.LocalBlockers.Add(string.IsNullOrEmpty(l.RadminDetail) ? "Radmin VPN non pret sur ton PC !" : l.RadminDetail);
+                else
+                {
+                    if (!l.RadminOk) res.LocalBlockers.Add(string.IsNullOrEmpty(l.RadminDetail) ? "Radmin VPN non pret sur ton PC !" : l.RadminDetail);
+                    if (l.EnhancedActive || l.EnhancedScanIncomplete) res.LocalBlockers.Add("EnhancedSCCT/conflit ACTIF sur ton PC !");
+                    if (l.RemasterActive) res.LocalBlockers.Add("Remaster AVIFIL32 actif sur ton PC !");
+                    if (l.AudioLeftoversActive) res.LocalBlockers.Add("Restes audio dsound/alsoft sur ton PC !");
+                    if (!(l.EnhancerPresent && l.EnhancerHashOk)) res.LocalBlockers.Add("Enhancer v1.3.0 absent/invalide sur ton PC !");
+                    if (l.ModVersion != Constants.EnhancerVersion || l.CoopMapCount < 11) res.LocalBlockers.Add("Patch coop / cartes incomplet sur ton PC !");
+                    if (l.ExeLaaEnabled) res.LocalBlockers.Add("Flag LAA actif sur ton PC !");
+                    if (!l.IniAuditOk) res.LocalBlockers.Add("Config INI jeu non normalisee sur ton PC !");
+                    if (!l.SteamRunning) res.LocalBlockers.Add("Steam ferme sur ton PC !");
+                    if (!l.FirewallGameOk || !l.FirewallEnhancerOk || !l.FirewallSelfOk) res.LocalBlockers.Add("Pare-feu Windows incomplet sur ton PC !");
+                }
                 return res;
             }
 
@@ -4715,7 +4727,7 @@ namespace SCCTFirstTry
 
             chkInjectUnicast = new CheckBox
             {
-                Text = "Forcer decouverte unicast vers IP ami (recommande ON sur Radmin VPN)",
+                Text = "Forcer decouverte unicast vers IP ami (recommande ON)",
                 Location = new Point(14, 141),
                 AutoSize = true,
                 Checked = true,
@@ -4731,7 +4743,7 @@ namespace SCCTFirstTry
             chkForceLaunch = new CheckBox
             {
                 Text = "Forcer lancement sans parite 2/2 (debug)",
-                Location = new Point(542, 141),
+                Location = new Point(610, 141),
                 AutoSize = true,
                 Checked = false,
                 ForeColor = WarnAmber,
@@ -4763,8 +4775,8 @@ namespace SCCTFirstTry
 
             chkLiveLog = new CheckBox
             {
-                Text = "Log stats live (System\\scct_live_stats.log)",
-                Location = new Point(542, 195),
+                Text = "Log stats live (scct_live_stats.log)",
+                Location = new Point(610, 195),
                 AutoSize = true,
                 Checked = true,
                 ForeColor = TextMuted,
