@@ -11,6 +11,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.ServiceProcess;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -33,17 +34,25 @@ namespace SCCTFirstTry
                 try
                 {
                     string gameDir = args[1];
+                    string sysDir = Path.Combine(gameDir, "System");
                     string enhancerExe = Path.Combine(gameDir, Constants.EnhancerFileName);
-                    string gameExe = Path.Combine(gameDir, "System", "splintercell3.exe");
+                    string gameExe = Path.Combine(sysDir, "splintercell3.exe");
                     string selfExe = Application.ExecutablePath;
                     bool ok1 = FirewallHelper.AddAllowRules(gameExe, "SCCT FirstTry - Game");
                     bool ok2 = FirewallHelper.AddAllowRules(enhancerExe, "SCCT FirstTry - Enhancer");
                     bool ok3 = FirewallHelper.AddAllowRules(selfExe, "SCCT FirstTry - Parity");
-                    Environment.Exit((ok1 && ok2 && ok3) ? 0 : 1);
+                    bool wsfNow = File.Exists(Path.Combine(sysDir, Constants.WsfDllRelPath))
+                        && File.Exists(Path.Combine(sysDir, Constants.WsfAsiRelPath))
+                        && File.Exists(Path.Combine(sysDir, Constants.WsfIniRelPath));
+                    string iniErr;
+                    bool ok4 = IniAuditHelper.Normalize(gameDir, wsfNow, true, null, out iniErr);
+                    if (!ok4)
+                        MessageBox.Show("Normalisation INI incomplete : " + iniErr, "SCCT First Try", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    Environment.Exit((ok1 && ok2 && ok3 && ok4) ? 0 : 1);
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show("Erreur pare-feu : " + ex.Message, "SCCT First Try", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("Erreur pare-feu / INI : " + ex.Message, "SCCT First Try", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     Environment.Exit(1);
                 }
                 return;
@@ -52,9 +61,20 @@ namespace SCCTFirstTry
             if (args.Length >= 1 && args[0] == "--check")
             {
                 string g = (args.Length >= 2) ? args[1] : GameChecker.AutoDetectGameDir();
+                var cfg = ClientConfig.Load();
                 var snap = GameChecker.CollectSnapshot(g, true);
+                snap.ApplyConfigContext(cfg, null);
                 Console.WriteLine(snap.ToSummaryText());
+                Console.Out.Flush();
                 Environment.Exit(snap.AllLocalOk ? 0 : 2);
+                return;
+            }
+
+            if (args.Length >= 1 && args[0] == "--self-test")
+            {
+                bool ok = SelfTestRunner.RunAll();
+                Console.Out.Flush();
+                Environment.Exit(ok ? 0 : 1);
                 return;
             }
 
@@ -64,7 +84,7 @@ namespace SCCTFirstTry
 
     static class Constants
     {
-        public const string ClientVersion = "3.1.0";
+        public const string ClientVersion = "3.2.0";
         public const string EnhancerVersion = "1.3.0";
         public const string EnhancerFileName = "scct_coop_enhancer-1.3.0.exe";
         public const string EnhancerDownloadUrl = "https://github.com/sholtrop/scct_enhanced_coop/releases/download/1.3.0/scct_coop_enhancer-1.3.0.exe";
@@ -82,6 +102,36 @@ namespace SCCTFirstTry
         public const int DiscoveryPort = 9100;
         public const int GamePort = 9103;
         public const int ResyncPort = 9104;
+        public const int SioUdpConnReset = -1744830452;
+
+        public const string RoleHost = "host";
+        public const string RoleClient = "client";
+
+        public static readonly int[] CoopUdpPorts = { ParityPort, DiscoveryPort, GamePort, ResyncPort };
+
+        public static readonly string[] ExtraCoopPackages = {
+            "Core.u",
+            "EchelonMenus.u",
+            "EchelonCharacter.u",
+            "EchelonIngredient.u",
+            "EchelonPattern.u"
+        };
+
+        public static string PortLabel(int port)
+        {
+            if (port == ParityPort) return "Parite";
+            if (port == DiscoveryPort) return "Decouverte LAN";
+            if (port == GamePort) return "Jeu";
+            if (port == ResyncPort) return "Resync";
+            return "Port " + port;
+        }
+
+        public static string NormalizeRole(string role)
+        {
+            if (!string.IsNullOrEmpty(role) && role.Trim().Equals(RoleClient, StringComparison.OrdinalIgnoreCase))
+                return RoleClient;
+            return RoleHost;
+        }
 
         // Offsets SCCT Enhanced Coop v1.3.0 (PE32, ImageBase = 0x10900000)
         public const uint PeImageBase = 0x10900000;
@@ -200,6 +250,7 @@ namespace SCCTFirstTry
         public string FriendIp = "";
         public bool InjectUnicast = true;
         public bool Tick60 = false; // 35 Hz vanilla par defaut (stabilite first try)
+        public string Role = Constants.RoleHost;
 
         public static string ConfigPath()
         {
@@ -225,6 +276,7 @@ namespace SCCTFirstTry
                     else if (k.Equals("FriendIp", StringComparison.OrdinalIgnoreCase)) cfg.FriendIp = v;
                     else if (k.Equals("InjectUnicast", StringComparison.OrdinalIgnoreCase)) cfg.InjectUnicast = (v != "0");
                     else if (k.Equals("Tick60", StringComparison.OrdinalIgnoreCase)) cfg.Tick60 = (v == "1");
+                    else if (k.Equals("Role", StringComparison.OrdinalIgnoreCase)) cfg.Role = Constants.NormalizeRole(v);
                 }
             }
             catch { }
@@ -241,6 +293,7 @@ namespace SCCTFirstTry
                 sb.AppendLine("FriendIp=" + (FriendIp ?? ""));
                 sb.AppendLine("InjectUnicast=" + (InjectUnicast ? "1" : "0"));
                 sb.AppendLine("Tick60=" + (Tick60 ? "1" : "0"));
+                sb.AppendLine("Role=" + Constants.NormalizeRole(Role));
                 File.WriteAllText(ConfigPath(), sb.ToString(), Encoding.UTF8);
             }
             catch { }
@@ -250,13 +303,174 @@ namespace SCCTFirstTry
     class AdapterChoice
     {
         public string Name;
+        public string Description = "";
         public string Ip;
         public bool IsVpn;
+        public bool IsRadmin;
         public int Priority;
 
         public override string ToString()
         {
-            return Ip + " — " + Name + (IsVpn ? " [VPN/LAN]" : "");
+            string tag = IsRadmin ? " [RADMIN VPN]" : (IsVpn ? " [VPN/LAN]" : "");
+            return Ip + " — " + Name + tag;
+        }
+    }
+
+    class RadminStatus
+    {
+        public bool AdapterPresent;
+        public bool AdapterUp;
+        public bool AdapterHas26Ip;
+        public string DetectedAdapterName = "";
+        public string DetectedIp = "";
+        public string SelectedIp = "";
+        public string ServiceState = "Inaccessible";
+        public bool Ok;
+        public string Detail = "";
+    }
+
+    static class RadminHelper
+    {
+        public static string CanonicalIp(string ipStr)
+        {
+            if (string.IsNullOrEmpty(ipStr)) return "";
+            IPAddress ip;
+            if (!IPAddress.TryParse(ipStr.Trim(), out ip)) return "";
+            if (ip.AddressFamily != AddressFamily.InterNetwork) return "";
+            return ip.ToString();
+        }
+
+        public static bool IsRadminIp(string ipStr)
+        {
+            if (string.IsNullOrEmpty(ipStr)) return false;
+            IPAddress ip;
+            if (!IPAddress.TryParse(ipStr.Trim(), out ip)) return false;
+            if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = ip.GetAddressBytes();
+            return b.Length == 4 && b[0] == 26;
+        }
+
+        public static bool IsPrivateLanIp(string ipStr)
+        {
+            if (string.IsNullOrEmpty(ipStr)) return false;
+            IPAddress ip;
+            if (!IPAddress.TryParse(ipStr.Trim(), out ip)) return false;
+            if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = ip.GetAddressBytes();
+            if (b.Length != 4) return false;
+            if (b[0] == 192 && b[1] == 168) return true;
+            if (b[0] == 10) return true;
+            if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return true;
+            if (b[0] == 169 && b[1] == 254) return true;
+            return false;
+        }
+
+        public static string QueryRvControlServiceState()
+        {
+            try
+            {
+                using (var sc = new ServiceController("RvControlSvc"))
+                {
+                    ServiceControllerStatus st = sc.Status;
+                    if (st == ServiceControllerStatus.Running) return "Running";
+                    if (st == ServiceControllerStatus.Stopped) return "Stopped";
+                    if (st == ServiceControllerStatus.StartPending || st == ServiceControllerStatus.StopPending
+                        || st == ServiceControllerStatus.ContinuePending || st == ServiceControllerStatus.PausePending)
+                        return "Pending";
+                    return st.ToString();
+                }
+            }
+            catch (InvalidOperationException) { return "NotInstalled"; }
+            catch (System.ComponentModel.Win32Exception) { return "Inaccessible"; }
+            catch { return "Inaccessible"; }
+        }
+
+        public static RadminStatus InspectCurrentHost(string selectedAdapterIp)
+        {
+            var status = new RadminStatus();
+            string rawSel = (selectedAdapterIp ?? "").Trim();
+            string canonSel = CanonicalIp(rawSel);
+            status.SelectedIp = string.IsNullOrEmpty(canonSel) ? rawSel : canonSel;
+            status.ServiceState = QueryRvControlServiceState();
+
+            var assigned26Ips = new HashSet<string>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    string label = ((ni.Name ?? "") + " " + (ni.Description ?? "")).ToLowerInvariant();
+                    bool nameMatches = label.Contains("radmin");
+                    string ip26 = "";
+
+                    if (ni.OperationalStatus == OperationalStatus.Up)
+                    {
+                        foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                        {
+                            if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                            string ip = ua.Address.ToString();
+                            if (IsRadminIp(ip))
+                            {
+                                assigned26Ips.Add(ip);
+                                if (string.IsNullOrEmpty(ip26)) ip26 = ip;
+                            }
+                        }
+                    }
+
+                    if (nameMatches || !string.IsNullOrEmpty(ip26))
+                    {
+                        status.AdapterPresent = true;
+                        bool isUp = (ni.OperationalStatus == OperationalStatus.Up);
+                        bool has26 = !string.IsNullOrEmpty(ip26);
+
+                        if (!status.AdapterHas26Ip && (has26 || !status.AdapterUp))
+                        {
+                            status.AdapterUp = isUp;
+                            status.AdapterHas26Ip = has26;
+                            status.DetectedAdapterName = ni.Name ?? "";
+                            status.DetectedIp = ip26;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            string effectiveIp = string.IsNullOrEmpty(status.SelectedIp) ? status.DetectedIp : status.SelectedIp;
+
+            if (!status.AdapterPresent)
+            {
+                status.Ok = false;
+                status.Detail = "Radmin VPN absent (installe/demarre Radmin VPN | RvControlSvc=" + status.ServiceState + ").";
+            }
+            else if (status.ServiceState != "Running" && status.ServiceState != "Inaccessible")
+            {
+                status.Ok = false;
+                status.Detail = "Service RvControlSvc non actif (" + status.ServiceState + ") — demarre Radmin VPN.";
+            }
+            else if (!status.AdapterUp || !status.AdapterHas26Ip)
+            {
+                status.Ok = false;
+                status.Detail = "Adaptateur Radmin VPN inactif ou sans IPv4 26.x.x.x (RvControlSvc=" + status.ServiceState + ").";
+            }
+            else if (!string.IsNullOrEmpty(status.SelectedIp) && !IsRadminIp(status.SelectedIp))
+            {
+                status.Ok = false;
+                if (IsPrivateLanIp(status.SelectedIp))
+                    status.Detail = "Adaptateur LAN/Wi-Fi (" + status.SelectedIp + ") selectionne au lieu de Radmin VPN (" + status.DetectedIp + ").";
+                else
+                    status.Detail = "Adaptateur non-Radmin (" + status.SelectedIp + ") selectionne au lieu de " + status.DetectedIp + ".";
+            }
+            else if (!string.IsNullOrEmpty(status.SelectedIp) && !assigned26Ips.Contains(status.SelectedIp))
+            {
+                status.Ok = false;
+                status.Detail = "IP Radmin " + status.SelectedIp + " non assignee sur ce PC (detectee : " + status.DetectedIp + ").";
+            }
+            else
+            {
+                status.Ok = true;
+                status.Detail = "Radmin VPN OK (" + effectiveIp + " | RvControlSvc=" + status.ServiceState + ")";
+            }
+
+            return status;
         }
     }
 
@@ -350,6 +564,11 @@ namespace SCCTFirstTry
         public string ExeBakHash = "";
         public string EchelonHash = "";
         public string EngineHash = "";
+        public string CoreHash = "";
+        public string EchelonMenusHash = "";
+        public string EchelonCharacterHash = "";
+        public string EchelonIngredientHash = "";
+        public string EchelonPatternHash = "";
         public bool ExeLaaEnabled = false;
         public string AudioLanguage = "";
         public bool SteamRunning = false;
@@ -357,7 +576,25 @@ namespace SCCTFirstTry
         public bool FirewallGameOk = false;
         public bool FirewallEnhancerOk = false;
         public bool FirewallSelfOk = false;
+        public string FirewallProfile = "";
+        public bool FirewallPublicActive = false;
         public bool Tick60Desired = false;
+
+        // Reseau, Radmin VPN, sondes ports, role & audit INI (v3.2.0)
+        public string AdapterIp = "";
+        public string AdapterName = "";
+        public string FriendIp = "";
+        public bool InjectUnicast = true;
+        public bool RadminOk = false;
+        public string RadminServiceState = "";
+        public string RadminDetail = "";
+        public bool PortsTested = false;
+        public bool PortsOk = false;
+        public string PortsSummary = "";
+        public string PortsDetail = "";
+        public string Role = Constants.RoleHost;
+        public bool IniAuditOk = false;
+        public string IniIssues = "";
 
         // Etat live (rafraichi dynamiquement sur chaque ping de parite)
         public int LiveGameProcCount = 0;
@@ -366,6 +603,7 @@ namespace SCCTFirstTry
         public bool LiveAllHooksOk = false;
         public string LiveBindIp = "";
         public bool LiveCaveEnabled = false;
+        public string LiveCaveIp = "";
         public int LiveTickHz = 0;
         public bool LiveDeltaPatched = false;
         public bool LiveModulesScanned = false;
@@ -376,6 +614,16 @@ namespace SCCTFirstTry
         public bool LiveEnhancedLoaded = false;
         public bool LiveRemasterLoaded = false;
         public bool LiveWsfLoaded = false;
+        public uint LiveSessionPtr = 0;
+        public uint LiveSessionState38 = 0;
+        public uint LiveSyncEnginePtr = 0;
+        public uint LiveStep = 0;
+        public uint LiveStatus = 0;
+        public uint LiveNegotiatedRate80 = 0;
+        public uint LiveMaxRate84 = 0;
+        public uint LiveWarmupFlag = 0;
+        public uint LiveUserChk0 = 0;
+        public uint LiveUserChk1 = 0;
         public string HostName = Environment.MachineName;
 
         public bool AllLocalOk
@@ -393,12 +641,92 @@ namespace SCCTFirstTry
                     && !ExeLaaEnabled
                     && !string.IsNullOrEmpty(ExeHash)
                     && !string.IsNullOrEmpty(ExeBakHash)
+                    && !string.IsNullOrEmpty(EchelonHash)
+                    && !string.IsNullOrEmpty(EngineHash)
+                    && !string.IsNullOrEmpty(CoreHash)
+                    && !string.IsNullOrEmpty(EchelonMenusHash)
+                    && !string.IsNullOrEmpty(EchelonCharacterHash)
+                    && !string.IsNullOrEmpty(EchelonIngredientHash)
+                    && !string.IsNullOrEmpty(EchelonPatternHash)
                     && CoopMapCount >= 11
+                    && RadminOk
+                    && IniAuditOk
                     && SteamRunning
                     && FirewallGameOk
                     && FirewallEnhancerOk
                     && FirewallSelfOk;
             }
+        }
+
+        public void ApplyConfigContext(ClientConfig cfg, PortProbeReport probeReport)
+        {
+            if (cfg != null)
+            {
+                Tick60Desired = cfg.Tick60;
+                InjectUnicast = cfg.InjectUnicast;
+                FriendIp = (cfg.FriendIp ?? "").Trim();
+                Role = Constants.NormalizeRole(cfg.Role);
+                AdapterIp = (cfg.AdapterIp ?? "").Trim();
+            }
+
+            var rad = RadminHelper.InspectCurrentHost(AdapterIp);
+            if (string.IsNullOrEmpty(AdapterIp) && rad.AdapterHas26Ip)
+            {
+                AdapterIp = rad.DetectedIp;
+                AdapterName = rad.DetectedAdapterName;
+            }
+            RadminOk = rad.Ok;
+            RadminServiceState = rad.ServiceState;
+            RadminDetail = rad.Detail;
+
+            if (probeReport != null && probeReport.Tested)
+            {
+                PortsTested = true;
+                PortsOk = probeReport.AllOk;
+                PortsSummary = probeReport.Summary ?? "";
+                PortsDetail = probeReport.BlockedDetails ?? "";
+            }
+        }
+
+        public LocalSnapshot WithRuntimeContext(string adapterIp, string adapterName, string friendIp, bool injectUnicast, bool tick60, string role, PortProbeReport probeReport)
+        {
+            var c = (LocalSnapshot)MemberwiseClone();
+            string rawAd = (adapterIp ?? "").Trim();
+            string canonAd = RadminHelper.CanonicalIp(rawAd);
+            c.AdapterIp = string.IsNullOrEmpty(canonAd) ? rawAd : canonAd;
+            c.AdapterName = adapterName ?? "";
+            string rawFr = (friendIp ?? "").Trim();
+            string canonFr = RadminHelper.CanonicalIp(rawFr);
+            c.FriendIp = string.IsNullOrEmpty(canonFr) ? rawFr : canonFr;
+            c.InjectUnicast = injectUnicast;
+            c.Tick60Desired = tick60;
+            c.Role = Constants.NormalizeRole(role);
+
+            var rad = RadminHelper.InspectCurrentHost(c.AdapterIp);
+            if (string.IsNullOrEmpty(c.AdapterIp) && rad.AdapterHas26Ip)
+            {
+                c.AdapterIp = rad.DetectedIp;
+                c.AdapterName = rad.DetectedAdapterName;
+            }
+            c.RadminOk = rad.Ok;
+            c.RadminServiceState = rad.ServiceState;
+            c.RadminDetail = rad.Detail;
+
+            if (probeReport != null && probeReport.Tested)
+            {
+                c.PortsTested = true;
+                c.PortsOk = probeReport.AllOk;
+                c.PortsSummary = probeReport.Summary ?? "";
+                c.PortsDetail = probeReport.BlockedDetails ?? "";
+            }
+            else
+            {
+                c.PortsTested = false;
+                c.PortsOk = false;
+                c.PortsSummary = "";
+                c.PortsDetail = "";
+            }
+            return c;
         }
 
         public LocalSnapshot WithTick60Desired(bool desired)
@@ -410,10 +738,52 @@ namespace SCCTFirstTry
 
         public LocalSnapshot CloneWithFreshLive(bool tick60Desired)
         {
+            return CloneWithFreshLive(tick60Desired, AdapterIp, AdapterName, FriendIp, InjectUnicast, Role, null, false);
+        }
+
+        public LocalSnapshot CloneWithFreshLive(bool tick60Desired, string adapterIp, string adapterName, string friendIp, bool injectUnicast, string role, PortProbeReport probeReport, bool overrideProbeReport)
+        {
             var c = (LocalSnapshot)MemberwiseClone();
             c.Tick60Desired = tick60Desired;
+            string rawAd = (adapterIp ?? "").Trim();
+            string canonAd = RadminHelper.CanonicalIp(rawAd);
+            c.AdapterIp = string.IsNullOrEmpty(canonAd) ? rawAd : canonAd;
+            c.AdapterName = adapterName ?? "";
+            string rawFr = (friendIp ?? "").Trim();
+            string canonFr = RadminHelper.CanonicalIp(rawFr);
+            c.FriendIp = string.IsNullOrEmpty(canonFr) ? rawFr : canonFr;
+            c.InjectUnicast = injectUnicast;
+            c.Role = Constants.NormalizeRole(role);
             c.SteamRunning = GameChecker.IsProcessRunning("steam");
             GameChecker.RefreshDiskState(c);
+
+            var rad = RadminHelper.InspectCurrentHost(c.AdapterIp);
+            if (string.IsNullOrEmpty(c.AdapterIp) && rad.AdapterHas26Ip)
+            {
+                c.AdapterIp = rad.DetectedIp;
+                c.AdapterName = rad.DetectedAdapterName;
+            }
+            c.RadminOk = rad.Ok;
+            c.RadminServiceState = rad.ServiceState;
+            c.RadminDetail = rad.Detail;
+
+            if (overrideProbeReport)
+            {
+                if (probeReport != null && probeReport.Tested)
+                {
+                    c.PortsTested = true;
+                    c.PortsOk = probeReport.AllOk;
+                    c.PortsSummary = probeReport.Summary ?? "";
+                    c.PortsDetail = probeReport.BlockedDetails ?? "";
+                }
+                else
+                {
+                    c.PortsTested = false;
+                    c.PortsOk = false;
+                    c.PortsSummary = "";
+                    c.PortsDetail = "";
+                }
+            }
 
             c.GameRunning = false;
             c.LiveGameProcCount = 0;
@@ -422,6 +792,7 @@ namespace SCCTFirstTry
             c.LiveAllHooksOk = false;
             c.LiveBindIp = "";
             c.LiveCaveEnabled = false;
+            c.LiveCaveIp = "";
             c.LiveTickHz = 0;
             c.LiveDeltaPatched = false;
             c.LiveModulesScanned = false;
@@ -432,6 +803,16 @@ namespace SCCTFirstTry
             c.LiveEnhancedLoaded = false;
             c.LiveRemasterLoaded = false;
             c.LiveWsfLoaded = false;
+            c.LiveSessionPtr = 0;
+            c.LiveSessionState38 = 0;
+            c.LiveSyncEnginePtr = 0;
+            c.LiveStep = 0;
+            c.LiveStatus = 0;
+            c.LiveNegotiatedRate80 = 0;
+            c.LiveMaxRate84 = 0;
+            c.LiveWarmupFlag = 0;
+            c.LiveUserChk0 = 0;
+            c.LiveUserChk1 = 0;
 
             var procs = Process.GetProcessesByName("splintercell3");
             try
@@ -456,8 +837,19 @@ namespace SCCTFirstTry
                         c.LiveAllHooksOk = ls.AllHooksOk;
                         c.LiveBindIp = ls.BindIp;
                         c.LiveCaveEnabled = ls.CaveEnabled;
+                        c.LiveCaveIp = ls.CaveIp;
                         c.LiveTickHz = ls.TickHz;
                         c.LiveDeltaPatched = ls.DeltaPatched;
+                        c.LiveSessionPtr = ls.SessionPtr;
+                        c.LiveSessionState38 = ls.SessionState38;
+                        c.LiveSyncEnginePtr = ls.SyncEnginePtr;
+                        c.LiveStep = ls.Step;
+                        c.LiveStatus = ls.Status;
+                        c.LiveNegotiatedRate80 = ls.NegotiatedRate80;
+                        c.LiveMaxRate84 = ls.MaxRate84;
+                        c.LiveWarmupFlag = ls.WarmupFlag;
+                        c.LiveUserChk0 = ls.UserChk0;
+                        c.LiveUserChk1 = ls.UserChk1;
                     }
                 }
             }
@@ -489,13 +881,30 @@ namespace SCCTFirstTry
             sb.Append("exe_bak_hash=").Append(Esc(ExeBakHash)).Append('\n');
             sb.Append("echelon_hash=").Append(Esc(EchelonHash)).Append('\n');
             sb.Append("engine_hash=").Append(Esc(EngineHash)).Append('\n');
+            sb.Append("core_hash=").Append(Esc(CoreHash)).Append('\n');
+            sb.Append("echelon_menus_hash=").Append(Esc(EchelonMenusHash)).Append('\n');
+            sb.Append("echelon_char_hash=").Append(Esc(EchelonCharacterHash)).Append('\n');
+            sb.Append("echelon_ingr_hash=").Append(Esc(EchelonIngredientHash)).Append('\n');
+            sb.Append("echelon_pat_hash=").Append(Esc(EchelonPatternHash)).Append('\n');
             sb.Append("laa=").Append(ExeLaaEnabled ? "1" : "0").Append('\n');
             sb.Append("audio_lang=").Append(Esc(AudioLanguage)).Append('\n');
             sb.Append("steam=").Append(SteamRunning ? "1" : "0").Append('\n');
             sb.Append("fw_game=").Append(FirewallGameOk ? "1" : "0").Append('\n');
             sb.Append("fw_enh=").Append(FirewallEnhancerOk ? "1" : "0").Append('\n');
             sb.Append("fw_self=").Append(FirewallSelfOk ? "1" : "0").Append('\n');
+            sb.Append("fw_profile=").Append(Esc(FirewallProfile)).Append('\n');
             sb.Append("tick60=").Append(Tick60Desired ? "1" : "0").Append('\n');
+            sb.Append("adapter_ip=").Append(Esc(AdapterIp)).Append('\n');
+            sb.Append("friend_ip=").Append(Esc(FriendIp)).Append('\n');
+            sb.Append("inject_unicast=").Append(InjectUnicast ? "1" : "0").Append('\n');
+            sb.Append("radmin_ok=").Append(RadminOk ? "1" : "0").Append('\n');
+            sb.Append("radmin_svc=").Append(Esc(RadminServiceState)).Append('\n');
+            sb.Append("ports_tested=").Append(PortsTested ? "1" : "0").Append('\n');
+            sb.Append("ports_ok=").Append(PortsOk ? "1" : "0").Append('\n');
+            sb.Append("ports_summary=").Append(Esc(Trunc(PortsSummary, 100))).Append('\n');
+            sb.Append("role=").Append(Esc(Constants.NormalizeRole(Role))).Append('\n');
+            sb.Append("ini_ok=").Append(IniAuditOk ? "1" : "0").Append('\n');
+            sb.Append("ini_issues=").Append(Esc(Trunc(IniIssues, 100))).Append('\n');
             sb.Append("game_running=").Append(GameRunning ? "1" : "0").Append('\n');
             if (GameRunning)
             {
@@ -505,6 +914,7 @@ namespace SCCTFirstTry
                 sb.Append("live_hook=").Append(LiveAllHooksOk ? "1" : "0").Append('\n');
                 sb.Append("live_bind=").Append(Esc(LiveBindIp)).Append('\n');
                 sb.Append("live_cave=").Append(LiveCaveEnabled ? "1" : "0").Append('\n');
+                sb.Append("live_cave_ip=").Append(Esc(LiveCaveIp)).Append('\n');
                 sb.Append("live_tick=").Append(LiveTickHz).Append('\n');
                 sb.Append("live_delta=").Append(LiveDeltaPatched ? "1" : "0").Append('\n');
                 sb.Append("live_mods_ok=").Append(LiveModulesScanned ? "1" : "0").Append('\n');
@@ -515,6 +925,12 @@ namespace SCCTFirstTry
                 sb.Append("live_enhanced=").Append(LiveEnhancedLoaded ? "1" : "0").Append('\n');
                 sb.Append("live_remaster=").Append(LiveRemasterLoaded ? "1" : "0").Append('\n');
                 sb.Append("live_wsf=").Append(LiveWsfLoaded ? "1" : "0").Append('\n');
+                sb.Append("live_s38=").Append(LiveSessionPtr != 0 ? LiveSessionState38.ToString() : "-").Append('\n');
+                sb.Append("live_se_ptr=").Append(LiveSyncEnginePtr.ToString("X")).Append('\n');
+                sb.Append("live_neg_rate=").Append(LiveNegotiatedRate80).Append('\n');
+                sb.Append("live_wf=").Append(LiveWarmupFlag).Append('\n');
+                sb.Append("live_chk0=").Append(LiveUserChk0.ToString("X")).Append('\n');
+                sb.Append("live_chk1=").Append(LiveUserChk1.ToString("X")).Append('\n');
             }
             return sb.ToString();
         }
@@ -538,6 +954,12 @@ namespace SCCTFirstTry
             return s.Replace("\r", "").Replace("\n", " ").Replace("=", "_");
         }
 
+        static string Trunc(string s, int maxLen)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Length <= maxLen ? s : (s.Substring(0, maxLen - 3) + "...");
+        }
+
         public string ToSummaryText()
         {
             var sb = new StringBuilder();
@@ -556,18 +978,30 @@ namespace SCCTFirstTry
             sb.AppendLine("ExeBakHash=" + ExeBakHash);
             sb.AppendLine("EchelonHash=" + EchelonHash);
             sb.AppendLine("EngineHash=" + EngineHash);
+            sb.AppendLine("CoreHash=" + CoreHash);
+            sb.AppendLine("EchelonMenusHash=" + EchelonMenusHash);
+            sb.AppendLine("EchelonCharacterHash=" + EchelonCharacterHash);
+            sb.AppendLine("EchelonIngredientHash=" + EchelonIngredientHash);
+            sb.AppendLine("EchelonPatternHash=" + EchelonPatternHash);
             sb.AppendLine("ExeLaaEnabled=" + ExeLaaEnabled);
             sb.AppendLine("AudioLanguage=" + AudioLanguage);
+            sb.AppendLine("RadminOk=" + RadminOk + " Service=" + RadminServiceState + " AdapterIp=" + AdapterIp);
+            if (!string.IsNullOrEmpty(RadminDetail)) sb.AppendLine("RadminDetail=" + RadminDetail);
+            sb.AppendLine("Role=" + Constants.NormalizeRole(Role) + " FriendIp=" + FriendIp + " InjectUnicast=" + InjectUnicast);
+            sb.AppendLine("IniAuditOk=" + IniAuditOk + (string.IsNullOrEmpty(IniIssues) ? "" : (" Issues=" + IniIssues)));
+            sb.AppendLine("PortsTested=" + PortsTested + " PortsOk=" + PortsOk + (string.IsNullOrEmpty(PortsSummary) ? "" : (" Summary=" + PortsSummary)));
             sb.AppendLine("SteamRunning=" + SteamRunning);
             sb.AppendLine("GameRunning=" + GameRunning + " ProcCount=" + LiveGameProcCount);
             if (GameRunning)
             {
-                sb.AppendLine("LiveValid=" + LiveValid + " Hooks=" + LiveHooksCount + "/3 Bind=" + LiveBindIp + " Tick=" + LiveTickHz + "Hz");
+                sb.AppendLine("LiveValid=" + LiveValid + " Hooks=" + LiveHooksCount + "/3 Bind=" + LiveBindIp + " Cave=" + (LiveCaveEnabled ? LiveCaveIp : "OFF") + " Tick=" + LiveTickHz + "Hz");
                 sb.AppendLine("LiveNetVerRead=" + LiveNetVerReadOk + " NetVerOk=" + LiveNetVerOk + " NetVer=" + LiveNetVerStr + " EnhancedLoaded=" + LiveEnhancedLoaded + " RemasterLoaded=" + LiveRemasterLoaded + " WsfLoaded=" + LiveWsfLoaded);
+                sb.AppendLine("LiveSession=" + LiveSessionPtr.ToString("X") + " s38=" + LiveSessionState38 + " SyncEngine=" + LiveSyncEnginePtr.ToString("X") + " Rate=" + LiveNegotiatedRate80 + " WF=" + LiveWarmupFlag + " Chk=" + LiveUserChk0.ToString("X") + "/" + LiveUserChk1.ToString("X"));
             }
             sb.AppendLine("FirewallGameOk=" + FirewallGameOk);
             sb.AppendLine("FirewallEnhancerOk=" + FirewallEnhancerOk);
             sb.AppendLine("FirewallSelfOk=" + FirewallSelfOk);
+            sb.AppendLine("FirewallProfile=" + FirewallProfile + " PublicActive=" + FirewallPublicActive);
             sb.AppendLine("AllLocalOk=" + AllLocalOk);
             return sb.ToString();
         }
@@ -717,6 +1151,31 @@ namespace SCCTFirstTry
             }
         }
 
+        public static string GetActiveFirewallProfileInfo(out bool isPublicActive)
+        {
+            isPublicActive = false;
+            object policyObj = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+                if (t == null) return "Inconnu";
+                policyObj = Activator.CreateInstance(t);
+                dynamic policy = policyObj;
+                int prof = policy.CurrentProfileTypes;
+                var parts = new List<string>();
+                if ((prof & 1) != 0) parts.Add("Domaine");
+                if ((prof & 2) != 0) parts.Add("Prive");
+                if ((prof & 4) != 0) { parts.Add("Public"); isPublicActive = true; }
+                return parts.Count > 0 ? string.Join("+", parts.ToArray()) : "Aucun";
+            }
+            catch { return "Inconnu"; }
+            finally
+            {
+                if (policyObj != null && Marshal.IsComObject(policyObj))
+                    try { Marshal.ReleaseComObject(policyObj); } catch { }
+            }
+        }
+
         public static bool AddAllowRules(string exePath, string ruleName)
         {
             if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath)) return false;
@@ -746,6 +1205,7 @@ namespace SCCTFirstTry
         static readonly KeyValuePair<string, KeyValuePair<string, string>>[] BorderlessRules = {
             Rule("MAIN", "ResX", "0"),
             Rule("MAIN", "ResY", "0"),
+            Rule("MAIN", "DisableAltTabFix", "0"),
             Rule("MAIN", "SkipIntro", "1"),
             Rule("WINDOWEDMODE", "ForceWindowedMode", "1"),
             Rule("WINDOWEDMODE", "UsePrimaryMonitor", "1"),
@@ -1113,6 +1573,385 @@ namespace SCCTFirstTry
         }
     }
 
+    class IniAuditResult
+    {
+        public bool Ok;
+        public List<string> Issues = new List<string>();
+        public string Summary
+        {
+            get { return Issues.Count == 0 ? "OK" : string.Join(" ; ", Issues.ToArray()); }
+        }
+    }
+
+    static class IniAuditHelper
+    {
+        public static string GetProgramDataIniPath()
+        {
+            try
+            {
+                string pd = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+                if (string.IsNullOrEmpty(pd)) return "";
+                return Path.Combine(pd, @"Ubisoft\Tom Clancy's Splinter Cell Chaos Theory\SplinterCell3.ini");
+            }
+            catch { return ""; }
+        }
+
+        static string StripInlineComment(string val)
+        {
+            if (string.IsNullOrEmpty(val)) return "";
+            int cIdx = val.IndexOf("//", StringComparison.Ordinal);
+            int sIdx = val.IndexOf(';');
+            int cut = -1;
+            if (cIdx >= 0 && sIdx >= 0) cut = Math.Min(cIdx, sIdx);
+            else if (cIdx >= 0) cut = cIdx;
+            else if (sIdx >= 0) cut = sIdx;
+            if (cut >= 0) val = val.Substring(0, cut);
+            return val.Trim();
+        }
+
+        static string ReadIniValue(string content, string section, string key)
+        {
+            if (string.IsNullOrEmpty(content)) return null;
+            string[] lines = content.Replace("\r\n", "\n").Split('\n');
+            string curSection = "";
+            foreach (var raw in lines)
+            {
+                string t = raw.Trim();
+                if (t.StartsWith("[") && t.EndsWith("]"))
+                {
+                    curSection = t.Substring(1, t.Length - 2).Trim();
+                    continue;
+                }
+                if (t.Length == 0 || t.StartsWith(";") || t.StartsWith("//")) continue;
+                if (!curSection.Equals(section, StringComparison.OrdinalIgnoreCase)) continue;
+                int eq = t.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = t.Substring(0, eq).Trim();
+                if (k.Equals(key, StringComparison.OrdinalIgnoreCase))
+                    return StripInlineComment(t.Substring(eq + 1));
+            }
+            return null;
+        }
+
+        // Modifie uniquement les cles cibles dans leur section exacte, en preservant CRLF/LF, commentaires et cles dupliquees hors cible
+        static string SetIniValues(string content, List<KeyValuePair<string, KeyValuePair<string, string>>> updates, out int changedCount)
+        {
+            changedCount = 0;
+            string eol = content.Contains("\r\n") ? "\r\n" : "\n";
+            var lines = new List<string>(content.Replace("\r\n", "\n").Split('\n'));
+            var applied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            string curSection = "";
+            for (int i = 0; i < lines.Count; i++)
+            {
+                string t = lines[i].Trim();
+                if (t.StartsWith("[") && t.EndsWith("]"))
+                {
+                    curSection = t.Substring(1, t.Length - 2).Trim();
+                    continue;
+                }
+                if (t.Length == 0 || t.StartsWith(";") || t.StartsWith("//")) continue;
+                int eq = lines[i].IndexOf('=');
+                if (eq <= 0) continue;
+                string key = lines[i].Substring(0, eq).Trim();
+
+                foreach (var u in updates)
+                {
+                    if (curSection.Equals(u.Key, StringComparison.OrdinalIgnoreCase)
+                        && key.Equals(u.Value.Key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        string id = u.Key + "." + u.Value.Key;
+                        string afterEq = lines[i].Substring(eq + 1);
+                        string curVal = StripInlineComment(afterEq);
+                        string comment = "";
+                        int cIdx = afterEq.IndexOf("//", StringComparison.Ordinal);
+                        int sIdx = afterEq.IndexOf(';');
+                        int cut = -1;
+                        if (cIdx >= 0 && sIdx >= 0) cut = Math.Min(cIdx, sIdx);
+                        else if (cIdx >= 0) cut = cIdx;
+                        else if (sIdx >= 0) cut = sIdx;
+                        if (cut >= 0) comment = afterEq.Substring(cut).TrimStart();
+
+                        if (!curVal.Equals(u.Value.Value, StringComparison.OrdinalIgnoreCase))
+                        {
+                            lines[i] = key + "=" + u.Value.Value + (comment.Length > 0 ? (" " + comment) : "");
+                            changedCount++;
+                        }
+                        applied.Add(id);
+                        break;
+                    }
+                }
+            }
+
+            // Ajouter proprement les cles manquantes dans leur section (ou creer la section en fin de fichier)
+            foreach (var u in updates)
+            {
+                string id = u.Key + "." + u.Value.Key;
+                if (applied.Contains(id)) continue;
+
+                int insertAt = -1;
+                string sName = "";
+                for (int i = 0; i < lines.Count; i++)
+                {
+                    string t = lines[i].Trim();
+                    if (t.StartsWith("[") && t.EndsWith("]"))
+                    {
+                        string nextSec = t.Substring(1, t.Length - 2).Trim();
+                        if (sName.Equals(u.Key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            insertAt = i;
+                            break;
+                        }
+                        sName = nextSec;
+                    }
+                }
+                if (insertAt < 0 && sName.Equals(u.Key, StringComparison.OrdinalIgnoreCase))
+                    insertAt = lines.Count;
+
+                if (insertAt >= 0)
+                {
+                    while (insertAt > 0 && lines[insertAt - 1].Trim().Length == 0) insertAt--;
+                    lines.Insert(insertAt, u.Value.Key + "=" + u.Value.Value);
+                }
+                else
+                {
+                    if (lines.Count > 0 && lines[lines.Count - 1].Trim().Length > 0) lines.Add("");
+                    lines.Add("[" + u.Key + "]");
+                    lines.Add(u.Value.Key + "=" + u.Value.Value);
+                }
+                changedCount++;
+                applied.Add(id);
+            }
+
+            return string.Join(eol, lines.ToArray());
+        }
+
+        static void AuditSingleGameIni(string path, string label, bool wsfInstalled, List<string> issues)
+        {
+            string raw;
+            try { raw = File.ReadAllText(path, Encoding.UTF8); }
+            catch (Exception ex) { issues.Add(label + " illisible (" + ex.Message + ")"); return; }
+
+            string maxFpsStr = ReadIniValue(raw, "SIMULATION", "MAXFPS");
+            int maxFps = 0;
+            if (string.IsNullOrEmpty(maxFpsStr) || !int.TryParse(maxFpsStr, out maxFps) || maxFps < 30 || maxFps > 60)
+                issues.Add(label + ": MAXFPS=" + (string.IsNullOrEmpty(maxFpsStr) ? "absent" : maxFpsStr) + " (requis 30..60)");
+
+            string emuIn = ReadIniValue(raw, "TRANSPORT_INBOUND", "USE_EMULATOR");
+            if (!string.IsNullOrEmpty(emuIn) && !emuIn.Equals("false", StringComparison.OrdinalIgnoreCase))
+                issues.Add(label + ": TRANSPORT_INBOUND.USE_EMULATOR=" + emuIn);
+
+            string emuOut = ReadIniValue(raw, "TRANSPORT_OUTBOUND", "USE_EMULATOR");
+            if (!string.IsNullOrEmpty(emuOut) && !emuOut.Equals("false", StringComparison.OrdinalIgnoreCase))
+                issues.Add(label + ": TRANSPORT_OUTBOUND.USE_EMULATOR=" + emuOut);
+
+            string useFs = ReadIniValue(raw, "D3DDrv.D3DRenderDevice", "UseFullscreen");
+            if (string.IsNullOrEmpty(useFs) || !useFs.Equals("False", StringComparison.OrdinalIgnoreCase))
+                issues.Add(label + ": UseFullscreen=" + (string.IsNullOrEmpty(useFs) ? "absent" : useFs) + " (requis False)");
+
+            string wantStartupFs = wsfInstalled ? "False" : "True";
+            string startupFs = ReadIniValue(raw, "WinDrv.WindowsClient", "StartupFullscreen");
+            if (string.IsNullOrEmpty(startupFs) || !startupFs.Equals(wantStartupFs, StringComparison.OrdinalIgnoreCase))
+                issues.Add(label + ": StartupFullscreen=" + (string.IsNullOrEmpty(startupFs) ? "absent" : startupFs) + " (attendu " + wantStartupFs + (wsfInstalled ? " avec WSF" : " sans WSF") + ")");
+        }
+
+        public static IniAuditResult Audit(string gameDir, bool wsfInstalled, bool wsfBorderless, bool includeProgramData)
+        {
+            var res = new IniAuditResult();
+            if (string.IsNullOrEmpty(gameDir) || !Directory.Exists(gameDir))
+            {
+                res.Issues.Add("Dossier du jeu introuvable");
+                res.Ok = false;
+                return res;
+            }
+
+            string sysDir = Path.Combine(gameDir, "System");
+            string mainIni = Path.Combine(sysDir, "SplinterCell3.ini");
+            if (!File.Exists(mainIni))
+                res.Issues.Add("System\\SplinterCell3.ini absent");
+            else
+                AuditSingleGameIni(mainIni, "System\\SplinterCell3.ini", wsfInstalled, res.Issues);
+
+            if (includeProgramData)
+            {
+                string pdIni = GetProgramDataIniPath();
+                if (!string.IsNullOrEmpty(pdIni) && File.Exists(pdIni))
+                    AuditSingleGameIni(pdIni, "ProgramData\\SplinterCell3.ini", wsfInstalled, res.Issues);
+            }
+
+            string settingsIni = Path.Combine(sysDir, "Settings.ini");
+            if (!File.Exists(settingsIni))
+            {
+                res.Issues.Add("System\\Settings.ini absent");
+            }
+            else
+            {
+                try
+                {
+                    string sRaw = File.ReadAllText(settingsIni, Encoding.UTF8);
+                    string lang = ReadIniValue(sRaw, "Localization", "Language");
+                    if (string.IsNullOrEmpty(lang))
+                        res.Issues.Add("Settings.ini: [Localization] Language vide/absent");
+                }
+                catch (Exception ex) { res.Issues.Add("Settings.ini illisible (" + ex.Message + ")"); }
+            }
+
+            if (wsfInstalled && !wsfBorderless)
+                res.Issues.Add("WidescreenFix.ini non normalise (borderless/FPSLimit=60/DisableAltTabFix=0)");
+
+            res.Ok = (res.Issues.Count == 0);
+            return res;
+        }
+
+        static KeyValuePair<string, KeyValuePair<string, string>> MakeRule(string section, string key, string value)
+        {
+            return new KeyValuePair<string, KeyValuePair<string, string>>(section, new KeyValuePair<string, string>(key, value));
+        }
+
+        static bool NormalizeSingleGameIni(string path, string backupDir, bool wsfInstalled, bool allowAccessDeniedWarn, Action<string> log, out string error)
+        {
+            error = "";
+            if (!File.Exists(path)) return true;
+
+            string raw;
+            try { raw = File.ReadAllText(path, Encoding.UTF8); }
+            catch (UnauthorizedAccessException ex)
+            {
+                if (allowAccessDeniedWarn)
+                {
+                    if (log != null) log("[WARN] Acces refuse sur " + path + " (" + ex.Message + "). Ignore.");
+                    return true;
+                }
+                error = "Acces refuse : " + path;
+                return false;
+            }
+            catch (Exception ex) { error = "Lecture impossible " + path + " : " + ex.Message; return false; }
+
+            var updates = new List<KeyValuePair<string, KeyValuePair<string, string>>>();
+            updates.Add(MakeRule("SIMULATION", "MAXFPS", "60"));
+            updates.Add(MakeRule("TRANSPORT_INBOUND", "USE_EMULATOR", "false"));
+            updates.Add(MakeRule("TRANSPORT_OUTBOUND", "USE_EMULATOR", "false"));
+            updates.Add(MakeRule("D3DDrv.D3DRenderDevice", "UseFullscreen", "False"));
+            updates.Add(MakeRule("WinDrv.WindowsClient", "StartupFullscreen", wsfInstalled ? "False" : "True"));
+
+            int changed;
+            string patched = SetIniValues(raw, updates, out changed);
+            if (changed == 0) return true;
+
+            try
+            {
+                Directory.CreateDirectory(backupDir);
+                string bakPath = GameChecker.MakeUniqueBackupPath(Path.Combine(backupDir, Path.GetFileName(path)));
+                File.Copy(path, bakPath, false);
+
+                string tmp = path + ".ini_tmp";
+                try
+                {
+                    File.WriteAllText(tmp, patched, new UTF8Encoding(false));
+                    GameChecker.SafeReplaceFile(tmp, path);
+                }
+                catch
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    throw;
+                }
+                if (log != null) log("INI normalise (" + changed + " cle(s)) : " + path + " (backup: " + Path.GetFileName(bakPath) + ")");
+                return true;
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                if (allowAccessDeniedWarn)
+                {
+                    if (log != null) log("[WARN] Ecriture refusee sur " + path + " (" + ex.Message + "). Lance en admin si besoin.");
+                    return true;
+                }
+                error = "Ecriture refusee : " + path;
+                return false;
+            }
+            catch (Exception ex) { error = "Erreur ecriture INI " + path + " : " + ex.Message; return false; }
+        }
+
+        public static bool Normalize(string gameDir, bool wsfInstalled, bool includeProgramData, Action<string> log, out string error)
+        {
+            error = "";
+            if (string.IsNullOrEmpty(gameDir) || !Directory.Exists(gameDir))
+            {
+                error = "Dossier du jeu invalide.";
+                return false;
+            }
+            if (GameChecker.IsProcessRunning("splintercell3"))
+            {
+                error = "Ferme splintercell3.exe avant de normaliser les fichiers INI.";
+                return false;
+            }
+
+            string sysDir = Path.Combine(gameDir, "System");
+            string mainIni = Path.Combine(sysDir, "SplinterCell3.ini");
+            string bakSys = Path.Combine(gameDir, "_Ini_backup", "System");
+            string bakPd = Path.Combine(gameDir, "_Ini_backup", "ProgramData");
+
+            if (!NormalizeSingleGameIni(mainIni, bakSys, wsfInstalled, false, log, out error))
+                return false;
+
+            if (includeProgramData)
+            {
+                string pdIni = GetProgramDataIniPath();
+                if (!string.IsNullOrEmpty(pdIni) && File.Exists(pdIni))
+                {
+                    string pdErr;
+                    if (!NormalizeSingleGameIni(pdIni, bakPd, wsfInstalled, false, log, out pdErr))
+                    {
+                        error = "ProgramData INI (elevation admin UAC requise ?) : " + pdErr;
+                        return false;
+                    }
+                }
+            }
+
+            if (wsfInstalled)
+            {
+                string wsfIni = Path.Combine(sysDir, Constants.WsfIniRelPath);
+                if (File.Exists(wsfIni) && !WidescreenFixHelper.IsBorderlessIniConfigured(wsfIni))
+                {
+                    try
+                    {
+                        string rawWsf = File.ReadAllText(wsfIni, Encoding.UTF8);
+                        string patchedWsf, pErr;
+                        if (WidescreenFixHelper.PatchBorderlessIni(rawWsf, out patchedWsf, out pErr))
+                        {
+                            string bakWsfDir = Path.Combine(bakSys, "scripts");
+                            Directory.CreateDirectory(bakWsfDir);
+                            string bakWsf = GameChecker.MakeUniqueBackupPath(Path.Combine(bakWsfDir, Path.GetFileName(wsfIni)));
+                            File.Copy(wsfIni, bakWsf, false);
+
+                            string tmp = wsfIni + ".ini_tmp";
+                            try
+                            {
+                                File.WriteAllText(tmp, patchedWsf, new UTF8Encoding(false));
+                                GameChecker.SafeReplaceFile(tmp, wsfIni);
+                            }
+                            catch
+                            {
+                                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                                throw;
+                            }
+                            if (log != null) log("WidescreenFix.ini normalise (borderless + FPSLimit=60 + DisableAltTabFix=0).");
+                        }
+                        else if (log != null)
+                        {
+                            log("[WARN] Patch WidescreenFix.ini : " + pErr);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        if (log != null) log("[WARN] Normalisation WidescreenFix.ini : " + ex.Message);
+                    }
+                }
+            }
+
+            return true;
+        }
+    }
+
     static class GameChecker
     {
         public static bool IsProcessRunning(string name)
@@ -1158,11 +1997,15 @@ namespace SCCTFirstTry
             return any;
         }
 
-        static readonly object wsfHashCacheLock = new object();
-        static string cachedWsfPath = "";
-        static long cachedWsfLen = -1;
-        static long cachedWsfTicks = -1;
-        static string cachedWsfHash = "";
+        class FileHashCacheEntry
+        {
+            public long Length;
+            public long LastWriteTicks;
+            public string ShortHash;
+        }
+
+        static readonly object fileHashCacheLock = new object();
+        static readonly Dictionary<string, FileHashCacheEntry> fileHashCache = new Dictionary<string, FileHashCacheEntry>(StringComparer.OrdinalIgnoreCase);
 
         public static void SafeReplaceFile(string tmpPath, string targetPath)
         {
@@ -1178,27 +2021,31 @@ namespace SCCTFirstTry
             return (attrs & FileAttributes.ReparsePoint) != 0;
         }
 
-        static string CachedShortSha256(string path)
+        public static string CachedShortSha256(string path)
         {
-            if (!File.Exists(path)) return "";
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return "";
             try
             {
                 var fi = new FileInfo(path);
-                lock (wsfHashCacheLock)
+                lock (fileHashCacheLock)
                 {
-                    if (cachedWsfPath.Equals(path, StringComparison.OrdinalIgnoreCase)
-                        && cachedWsfLen == fi.Length
-                        && cachedWsfTicks == fi.LastWriteTimeUtc.Ticks
-                        && !string.IsNullOrEmpty(cachedWsfHash))
-                        return cachedWsfHash;
+                    FileHashCacheEntry existing;
+                    if (fileHashCache.TryGetValue(path, out existing)
+                        && existing.Length == fi.Length
+                        && existing.LastWriteTicks == fi.LastWriteTimeUtc.Ticks
+                        && !string.IsNullOrEmpty(existing.ShortHash))
+                        return existing.ShortHash;
                 }
                 string h = ShortSha256File(path);
-                lock (wsfHashCacheLock)
+                lock (fileHashCacheLock)
                 {
-                    cachedWsfPath = path;
-                    cachedWsfLen = fi.Length;
-                    cachedWsfTicks = fi.LastWriteTimeUtc.Ticks;
-                    cachedWsfHash = h;
+                    if (fileHashCache.Count > 128) fileHashCache.Clear();
+                    fileHashCache[path] = new FileHashCacheEntry
+                    {
+                        Length = fi.Length,
+                        LastWriteTicks = fi.LastWriteTimeUtc.Ticks,
+                        ShortHash = h
+                    };
                 }
                 return h;
             }
@@ -1359,9 +2206,9 @@ namespace SCCTFirstTry
                         string fFull = Path.GetFullPath(f);
                         if (!fFull.StartsWith(sysRootFull, StringComparison.OrdinalIgnoreCase)) continue;
                         string rel = fFull.Substring(sysRootFull.Length);
-                        if (IsProtectedSystemRelPath(rel)) continue;
                         try { if (IsReparsePoint(f)) { scanIncomplete = true; continue; } }
                         catch { scanIncomplete = true; continue; }
+                        if (IsProtectedSystemRelPath(rel)) continue;
 
                         string name = Path.GetFileName(f).ToLowerInvariant();
                         string relLow = rel.ToLowerInvariant();
@@ -1429,6 +2276,11 @@ namespace SCCTFirstTry
             if (!File.Exists(Path.Combine(sys, "splintercell3.exe.bak"))) s.ExeBakHash = "";
             if (!File.Exists(Path.Combine(sys, "Echelon.u"))) s.EchelonHash = "";
             if (!File.Exists(Path.Combine(sys, "Engine.u"))) s.EngineHash = "";
+            if (!File.Exists(Path.Combine(sys, "Core.u"))) s.CoreHash = "";
+            if (!File.Exists(Path.Combine(sys, "EchelonMenus.u"))) s.EchelonMenusHash = "";
+            if (!File.Exists(Path.Combine(sys, "EchelonCharacter.u"))) s.EchelonCharacterHash = "";
+            if (!File.Exists(Path.Combine(sys, "EchelonIngredient.u"))) s.EchelonIngredientHash = "";
+            if (!File.Exists(Path.Combine(sys, "EchelonPattern.u"))) s.EchelonPatternHash = "";
             string mapsDir = Path.Combine(s.GameDir, "Data", "Maps");
             if (!Directory.Exists(mapsDir)) { s.CoopMapCount = 0; s.MapsHash = ""; }
             else
@@ -1456,7 +2308,23 @@ namespace SCCTFirstTry
             string wsfIni = Path.Combine(sys, Constants.WsfIniRelPath);
             s.WidescreenFixInstalled = File.Exists(wsfDll) && File.Exists(wsfAsi) && File.Exists(wsfIni);
             s.WidescreenFixBorderless = s.WidescreenFixInstalled && WidescreenFixHelper.IsBorderlessIniConfigured(wsfIni);
-            s.WidescreenFixHash = s.WidescreenFixInstalled ? CachedShortSha256(wsfAsi) : "";
+            if (s.WidescreenFixInstalled)
+            {
+                string hDll = CachedShortSha256(wsfDll);
+                string hAsi = CachedShortSha256(wsfAsi);
+                string hIni = CachedShortSha256(wsfIni);
+                s.WidescreenFixHash = (!string.IsNullOrEmpty(hDll) && !string.IsNullOrEmpty(hAsi) && !string.IsNullOrEmpty(hIni))
+                    ? ShortSha256String(hDll + ":" + hAsi + ":" + hIni)
+                    : "";
+            }
+            else
+            {
+                s.WidescreenFixHash = "";
+            }
+
+            var iniAudit = IniAuditHelper.Audit(s.GameDir, s.WidescreenFixInstalled, s.WidescreenFixBorderless, true);
+            s.IniAuditOk = iniAudit.Ok;
+            s.IniIssues = iniAudit.Ok ? "" : iniAudit.Summary;
         }
 
         public static void DownloadFileWithTimeout(string url, string destPath, int timeoutMs)
@@ -1489,7 +2357,7 @@ namespace SCCTFirstTry
                 while ((n = src.Read(buf, 0, buf.Length)) > 0)
                 {
                     if (sw.ElapsedMilliseconds > totalDeadlineMs)
-                        throw new TimeoutException("Telechargement trop long (deadline depassee).");
+                        throw new System.TimeoutException("Telechargement trop long (deadline depassee).");
                     totalRead += n;
                     if (totalRead > maxBytes)
                         throw new IOException("Taille maximale depassee (" + maxBytes + " octets).");
@@ -1596,10 +2464,15 @@ namespace SCCTFirstTry
 
             string gameExe = Path.Combine(sys, "splintercell3.exe");
             string exeBak = Path.Combine(sys, "splintercell3.exe.bak");
-            s.ExeHash = ShortSha256File(gameExe);
-            s.ExeBakHash = ShortSha256File(exeBak);
-            s.EchelonHash = ShortSha256File(Path.Combine(sys, "Echelon.u"));
-            s.EngineHash = ShortSha256File(Path.Combine(sys, "Engine.u"));
+            s.ExeHash = CachedShortSha256(gameExe);
+            s.ExeBakHash = CachedShortSha256(exeBak);
+            s.EchelonHash = CachedShortSha256(Path.Combine(sys, "Echelon.u"));
+            s.EngineHash = CachedShortSha256(Path.Combine(sys, "Engine.u"));
+            s.CoreHash = CachedShortSha256(Path.Combine(sys, "Core.u"));
+            s.EchelonMenusHash = CachedShortSha256(Path.Combine(sys, "EchelonMenus.u"));
+            s.EchelonCharacterHash = CachedShortSha256(Path.Combine(sys, "EchelonCharacter.u"));
+            s.EchelonIngredientHash = CachedShortSha256(Path.Combine(sys, "EchelonIngredient.u"));
+            s.EchelonPatternHash = CachedShortSha256(Path.Combine(sys, "EchelonPattern.u"));
             s.ExeLaaEnabled = PeHelper.IsLargeAddressAware(gameExe) || PeHelper.IsLargeAddressAware(exeBak);
 
             // Langue reelle utilisee par Chaos Theory (System\Settings.ini)
@@ -1615,6 +2488,10 @@ namespace SCCTFirstTry
                     }
                 }
             }
+
+            bool isPub;
+            s.FirewallProfile = FirewallHelper.GetActiveFirewallProfileInfo(out isPub);
+            s.FirewallPublicActive = isPub;
 
             if (checkFirewall)
             {
@@ -1669,29 +2546,44 @@ namespace SCCTFirstTry
                     if (ni.OperationalStatus != OperationalStatus.Up) continue;
                     if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
 
-                    string label = (ni.Name + " " + ni.Description).ToLowerInvariant();
-                    bool isVpn = label.Contains("radmin") || label.Contains("wireguard") || label.Contains("wintun")
+                    string label = ((ni.Name ?? "") + " " + (ni.Description ?? "")).ToLowerInvariant();
+                    bool isRadminName = label.Contains("radmin");
+                    bool isVpn = isRadminName || label.Contains("wireguard") || label.Contains("wintun")
                         || label.Contains("zerotier") || label.Contains("tailscale") || label.Contains("hamachi")
                         || label.Contains("tap-windows");
 
-                    int prio = 50;
-                    if (label.Contains("radmin")) prio = 1;
-                    else if (label.Contains("wireguard") || label.Contains("wintun")) prio = 2;
-                    else if (label.Contains("zerotier")) prio = 3;
-                    else if (label.Contains("tailscale")) prio = 4;
-                    else if (label.Contains("hamachi")) prio = 5;
-                    else if (label.Contains("ethernet")) prio = 20;
-                    else if (label.Contains("wi-fi") || label.Contains("wifi")) prio = 25;
+                    int basePrio = 50;
+                    if (isRadminName) basePrio = 0;
+                    else if (label.Contains("wireguard") || label.Contains("wintun")) basePrio = 2;
+                    else if (label.Contains("zerotier")) basePrio = 3;
+                    else if (label.Contains("tailscale")) basePrio = 4;
+                    else if (label.Contains("hamachi")) basePrio = 5;
+                    else if (label.Contains("ethernet")) basePrio = 20;
+                    else if (label.Contains("wi-fi") || label.Contains("wifi")) basePrio = 25;
 
                     foreach (var ua in ni.GetIPProperties().UnicastAddresses)
                     {
                         if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
                         string ip = ua.Address.ToString();
                         if (ip.StartsWith("127.") || ip.StartsWith("169.254.")) continue;
-                        if (ip.StartsWith("26.") && prio > 1) { isVpn = true; prio = 1; }
+
+                        int prio = basePrio;
+                        bool ip26 = RadminHelper.IsRadminIp(ip);
+                        bool isRad = false;
+                        if (isRadminName && ip26) { isRad = true; isVpn = true; prio = 0; }
+                        else if (ip26) { isRad = true; isVpn = true; prio = 1; }
+                        else if (isRadminName) { isVpn = true; prio = 6; }
                         else if (ip.StartsWith("10.8.0.") && prio > 2) { isVpn = true; prio = 2; }
 
-                        list.Add(new AdapterChoice { Name = ni.Name, Ip = ip, IsVpn = isVpn, Priority = prio });
+                        list.Add(new AdapterChoice
+                        {
+                            Name = ni.Name,
+                            Description = ni.Description ?? "",
+                            Ip = ip,
+                            IsVpn = isVpn,
+                            IsRadmin = isRad,
+                            Priority = prio
+                        });
                     }
                 }
             }
@@ -1713,252 +2605,1245 @@ namespace SCCTFirstTry
         }
     }
 
+    class PortDirectionStats
+    {
+        public int Sent;
+        public int Received;
+        public long MinRttMs;
+        public long AvgRttMs;
+        public long MaxRttMs;
+        public int LossPct
+        {
+            get { return Sent <= 0 ? 100 : (int)Math.Round(100.0 * (Sent - Received) / Sent); }
+        }
+        public bool Ok
+        {
+            get { return Sent > 0 && Received == Sent; }
+        }
+
+        public string ToCompactString()
+        {
+            if (Sent <= 0) return "n/a";
+            if (Received <= 0) return "0/" + Sent + " (100% perte)";
+            return Received + "/" + Sent + " " + AvgRttMs + "ms (" + LossPct + "% perte)";
+        }
+    }
+
+    class PortProbeEntry
+    {
+        public int Port;
+        public string Label = "";
+        public bool LocalBindOk = true;
+        public bool RemoteBindOk = true;
+        public PortDirectionStats Forward = new PortDirectionStats();
+        public PortDirectionStats Reverse = new PortDirectionStats();
+        public bool Ok { get { return LocalBindOk && RemoteBindOk && Forward.Ok && Reverse.Ok; } }
+        public string DiagnosticText = "";
+    }
+
+    class PortProbeReport
+    {
+        public bool Tested;
+        public bool BusyGameRunning;
+        public string Error = "";
+        public string LocalIp = "";
+        public string PeerIp = "";
+        public DateTime TimestampUtc = DateTime.MinValue;
+        public List<PortProbeEntry> Entries = new List<PortProbeEntry>();
+        public bool AllOk;
+        public string Summary = "";
+        public string BlockedDetails = "";
+
+        public string FormatTable()
+        {
+            var sb = new StringBuilder();
+            foreach (var e in Entries)
+            {
+                sb.AppendLine("  UDP " + e.Port + " (" + e.Label + ") : "
+                    + (e.Ok ? "OK" : "BLOQUE")
+                    + " | moi->ami: " + e.Forward.ToCompactString()
+                    + " | ami->moi: " + e.Reverse.ToCompactString()
+                    + (string.IsNullOrEmpty(e.DiagnosticText) ? "" : (" | " + e.DiagnosticText)));
+            }
+            return sb.ToString();
+        }
+    }
+
+    class ParitySyncResult
+    {
+        public bool Ok;
+        public long RttMs;
+        public Dictionary<string, string> RemoteMap;
+        public string Error = "";
+    }
+
+    class ParityAndProbeNode : IDisposable
+    {
+        readonly IPAddress bindAddress;
+        readonly int[] ports;
+        readonly Func<LocalSnapshot> getFreshLocalSnap;
+        readonly Func<bool> isGameOrEnhancerRunning;
+        readonly Func<string> getAllowedFriendIp;
+        readonly Action<IPAddress, Dictionary<string, string>> onPeerSnapReceived;
+        readonly Action<string, IPAddress, string> onCommittedReport;
+        readonly Action<string> log;
+        readonly HashSet<int> simulatedDropPorts = new HashSet<int>();
+        readonly object dropLock = new object();
+        readonly object tempLock = new object();
+        readonly object sessionLock = new object();
+        readonly Dictionary<int, UdpClient> tempListeners = new Dictionary<int, UdpClient>();
+        readonly Dictionary<int, CancellationTokenSource> tempCts = new Dictionary<int, CancellationTokenSource>();
+        readonly HashSet<int> allowedPortsSet;
+        int reverseProbeRunning = 0;
+        string activeProbeNonce = "";
+        IPAddress activeProbePeerIp;
+        DateTime activeProbeUtc = DateTime.MinValue;
+        volatile bool running = false;
+        volatile bool disposed = false;
+        UdpClient parityServer;
+        CancellationTokenSource serverCts;
+        DateTime tempExpiryUtc = DateTime.MinValue;
+
+        public ParityAndProbeNode(
+            IPAddress bindAddress,
+            int[] ports,
+            Func<LocalSnapshot> getFreshLocalSnap,
+            Func<bool> isGameOrEnhancerRunning,
+            Action<IPAddress, Dictionary<string, string>> onPeerSnapReceived,
+            Action<string, IPAddress, string> onCommittedReport,
+            Action<string> log,
+            Func<string> getAllowedFriendIp = null)
+        {
+            this.bindAddress = bindAddress ?? IPAddress.Any;
+            this.ports = (ports != null && ports.Length == 4) ? (int[])ports.Clone() : (int[])Constants.CoopUdpPorts.Clone();
+            this.allowedPortsSet = new HashSet<int>(this.ports);
+            this.getFreshLocalSnap = getFreshLocalSnap;
+            this.isGameOrEnhancerRunning = isGameOrEnhancerRunning ?? (() => false);
+            this.getAllowedFriendIp = getAllowedFriendIp;
+            this.onPeerSnapReceived = onPeerSnapReceived;
+            this.onCommittedReport = onCommittedReport;
+            this.log = log;
+        }
+
+        bool IsAllowedFriend(IPAddress srcIp, bool requireConfigured)
+        {
+            if (getAllowedFriendIp == null) return true;
+            string allowed = RadminHelper.CanonicalIp(getAllowedFriendIp());
+            if (string.IsNullOrEmpty(allowed)) return !requireConfigured;
+            return srcIp != null && srcIp.ToString() == allowed;
+        }
+
+        bool MatchesActiveProbeSession(string nonce, IPAddress srcIp)
+        {
+            if (string.IsNullOrEmpty(nonce) || srcIp == null) return false;
+            lock (sessionLock)
+            {
+                if (string.IsNullOrEmpty(activeProbeNonce) || activeProbePeerIp == null) return false;
+                if ((DateTime.UtcNow - activeProbeUtc).TotalSeconds > 30.0) return false;
+                return activeProbeNonce == nonce && activeProbePeerIp.Equals(srcIp);
+            }
+        }
+
+        public int ParityPort { get { return ports[0]; } }
+        public int[] Ports { get { return (int[])ports.Clone(); } }
+
+        public void SetSimulatedDropPorts(IEnumerable<int> dropPorts)
+        {
+            lock (dropLock)
+            {
+                simulatedDropPorts.Clear();
+                if (dropPorts != null)
+                {
+                    foreach (var p in dropPorts) simulatedDropPorts.Add(p);
+                }
+            }
+        }
+
+        bool IsPortDropped(int port)
+        {
+            lock (dropLock) return simulatedDropPorts.Contains(port);
+        }
+
+        public static void DisableConnReset(UdpClient client)
+        {
+            if (client == null) return;
+            try
+            {
+                client.Client.IOControl((IOControlCode)Constants.SioUdpConnReset, new byte[] { 0, 0, 0, 0 }, null);
+            }
+            catch { }
+        }
+
+        static UdpClient CreateBoundUdp(IPAddress ip, int port, int recvTimeoutMs)
+        {
+            var cli = new UdpClient(new IPEndPoint(ip ?? IPAddress.Any, port));
+            DisableConnReset(cli);
+            if (recvTimeoutMs > 0) cli.Client.ReceiveTimeout = recvTimeoutMs;
+            return cli;
+        }
+
+        void LogMsg(string msg)
+        {
+            if (log != null) log(msg);
+        }
+
+        public bool Start(out string error)
+        {
+            error = "";
+            if (running) return true;
+            try
+            {
+                serverCts = new CancellationTokenSource();
+                parityServer = CreateBoundUdp(bindAddress, ports[0], 0);
+                running = true;
+
+                var localServer = parityServer;
+                var localCts = serverCts;
+
+                Task.Run(() =>
+                {
+                    var ep = new IPEndPoint(IPAddress.Any, 0);
+                    var lastPingByIp = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+                    DateTime lastGlobalPing = DateTime.MinValue;
+
+                    while (running && !localCts.IsCancellationRequested)
+                    {
+                        try
+                        {
+                            byte[] buf = localServer.Receive(ref ep);
+                            string req = Encoding.UTF8.GetString(buf);
+                            if (string.IsNullOrEmpty(req)) continue;
+
+                            if (req.StartsWith("SCCT_PARITY_PING", StringComparison.Ordinal))
+                            {
+                                DateTime now = DateTime.UtcNow;
+                                string srcKey = ep.Address.ToString();
+                                if ((now - lastGlobalPing).TotalMilliseconds < 150) continue;
+                                DateTime prevIp;
+                                if (lastPingByIp.TryGetValue(srcKey, out prevIp) && (now - prevIp).TotalMilliseconds < 400) continue;
+                                if (lastPingByIp.Count > 64) lastPingByIp.Clear();
+                                lastGlobalPing = now;
+                                lastPingByIp[srcKey] = now;
+
+                                int nl = req.IndexOf('\n');
+                                if (nl >= 0 && nl + 1 < req.Length && onPeerSnapReceived != null)
+                                {
+                                    var peerMap = LocalSnapshot.ParseMap(req.Substring(nl + 1));
+                                    if (peerMap.Count > 0) onPeerSnapReceived(ep.Address, peerMap);
+                                }
+
+                                var fresh = getFreshLocalSnap != null ? getFreshLocalSnap() : new LocalSnapshot();
+                                string resp = "SCCT_PARITY_PONG\n" + fresh.Serialize();
+                                byte[] rb = Encoding.UTF8.GetBytes(resp);
+                                localServer.Send(rb, rb.Length, ep);
+                                continue;
+                            }
+
+                            if (req.StartsWith("SCCT_ECHO_REQ|", StringComparison.Ordinal))
+                            {
+                                HandleEchoRequest(localServer, ports[0], req, ep);
+                                continue;
+                            }
+
+                            if (req.StartsWith("SCCT_PORT_PROBE_OPEN|", StringComparison.Ordinal))
+                            {
+                                string nonce = req.Substring("SCCT_PORT_PROBE_OPEN|".Length).Trim();
+                                if (string.IsNullOrEmpty(nonce) || !IsAllowedFriend(ep.Address, true))
+                                    continue;
+                                if (isGameOrEnhancerRunning())
+                                {
+                                    byte[] busy = Encoding.UTF8.GetBytes("SCCT_PORT_PROBE_BUSY|" + nonce);
+                                    localServer.Send(busy, busy.Length, ep);
+                                    continue;
+                                }
+
+                                lock (sessionLock)
+                                {
+                                    activeProbeNonce = nonce;
+                                    activeProbePeerIp = ep.Address;
+                                    activeProbeUtc = DateTime.UtcNow;
+                                }
+
+                                Dictionary<int, bool> status = OpenTempProbeListeners(15000);
+                                var sb = new StringBuilder();
+                                sb.Append("SCCT_PORT_PROBE_READY|").Append(nonce);
+                                for (int i = 1; i < ports.Length; i++)
+                                {
+                                    bool ok;
+                                    status.TryGetValue(ports[i], out ok);
+                                    sb.Append('|').Append(ports[i]).Append('=').Append(ok ? "OK" : "BIND_FAIL");
+                                }
+                                byte[] ready = Encoding.UTF8.GetBytes(sb.ToString());
+                                localServer.Send(ready, ready.Length, ep);
+                                continue;
+                            }
+
+                            if (req.StartsWith("SCCT_PORT_PROBE_REVERSE|", StringComparison.Ordinal))
+                            {
+                                string nonce = req.Substring("SCCT_PORT_PROBE_REVERSE|".Length).Trim();
+                                if (!IsAllowedFriend(ep.Address, true) || !MatchesActiveProbeSession(nonce, ep.Address))
+                                    continue;
+                                if (Interlocked.CompareExchange(ref reverseProbeRunning, 1, 0) != 0)
+                                    continue;
+                                IPEndPoint replyEp = new IPEndPoint(ep.Address, ep.Port);
+                                IPAddress targetIp = ep.Address;
+                                Task.Run(() =>
+                                {
+                                    try
+                                    {
+                                        string resultLine = RunReverseProbes(targetIp, nonce);
+                                        byte[] rb = Encoding.UTF8.GetBytes(resultLine);
+                                        if (running && !localCts.IsCancellationRequested)
+                                            localServer.Send(rb, rb.Length, replyEp);
+                                    }
+                                    catch { }
+                                    finally { Interlocked.Exchange(ref reverseProbeRunning, 0); }
+                                });
+                                continue;
+                            }
+
+                            if (req.StartsWith("SCCT_PORT_PROBE_COMMIT|", StringComparison.Ordinal))
+                            {
+                                string[] parts = req.Split(new[] { '|' }, 4);
+                                if (parts.Length >= 3 && onCommittedReport != null)
+                                {
+                                    string nonce = parts[1];
+                                    if (!IsAllowedFriend(ep.Address, true) || !MatchesActiveProbeSession(nonce, ep.Address))
+                                        continue;
+                                    bool allOk = (parts[2] == "1");
+                                    string summary = parts.Length >= 4 ? parts[3] : "";
+                                    lock (sessionLock) { activeProbeNonce = ""; activeProbePeerIp = null; }
+                                    if (allOk) onCommittedReport(nonce, ep.Address, summary);
+                                }
+                                continue;
+                            }
+
+                            if (req.StartsWith("SCCT_PORT_PROBE_CLOSE|", StringComparison.Ordinal))
+                            {
+                                string nonce = req.Substring("SCCT_PORT_PROBE_CLOSE|".Length).Trim();
+                                if (!IsAllowedFriend(ep.Address, true) || !MatchesActiveProbeSession(nonce, ep.Address))
+                                    continue;
+                                lock (sessionLock) { activeProbeNonce = ""; activeProbePeerIp = null; }
+                                StopTempProbeListeners();
+                                continue;
+                            }
+                        }
+                        catch
+                        {
+                            if (!running || localCts.IsCancellationRequested) break;
+                        }
+                    }
+                });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                running = false;
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        void HandleEchoRequest(UdpClient listener, int listenPort, string req, IPEndPoint ep)
+        {
+            if (IsPortDropped(listenPort)) return;
+            string[] parts = req.Split('|');
+            if (parts.Length < 4) return;
+            int claimedPort;
+            if (!int.TryParse(parts[1], out claimedPort)) return;
+            if (!allowedPortsSet.Contains(claimedPort) || claimedPort != listenPort) return;
+            string ack = "SCCT_ECHO_ACK|" + listenPort + "|" + parts[2] + "|" + parts[3];
+            byte[] ab = Encoding.UTF8.GetBytes(ack);
+            listener.Send(ab, ab.Length, ep);
+        }
+
+        public Dictionary<int, bool> OpenTempProbeListeners(int autoExpireMs)
+        {
+            StopTempProbeListeners();
+            var result = new Dictionary<int, bool>();
+            lock (tempLock)
+            {
+                tempExpiryUtc = DateTime.UtcNow.AddMilliseconds(Math.Max(1500, autoExpireMs));
+                for (int i = 1; i < ports.Length; i++)
+                {
+                    int p = ports[i];
+                    try
+                    {
+                        var cli = CreateBoundUdp(bindAddress, p, 0);
+                        var cts = new CancellationTokenSource();
+                        tempListeners[p] = cli;
+                        tempCts[p] = cts;
+                        result[p] = true;
+
+                        int localPort = p;
+                        Task.Run(() =>
+                        {
+                            var ep = new IPEndPoint(IPAddress.Any, 0);
+                            while (!cts.IsCancellationRequested && running)
+                            {
+                                try
+                                {
+                                    byte[] buf = cli.Receive(ref ep);
+                                    string req = Encoding.UTF8.GetString(buf);
+                                    if (req.StartsWith("SCCT_ECHO_REQ|", StringComparison.Ordinal))
+                                        HandleEchoRequest(cli, localPort, req, ep);
+                                }
+                                catch
+                                {
+                                    if (cts.IsCancellationRequested || !running) break;
+                                }
+                            }
+                        });
+                    }
+                    catch
+                    {
+                        result[p] = false;
+                    }
+                }
+
+                // Auto-fermeture securisee apres expiration (libere 9100/9103/9104 meme si l'ami se deconnecte)
+                DateTime myExpiry = tempExpiryUtc;
+                Task.Run(() =>
+                {
+                    int waitMs = (int)Math.Max(500, (myExpiry - DateTime.UtcNow).TotalMilliseconds);
+                    Thread.Sleep(waitMs);
+                    bool shouldClose = false;
+                    lock (tempLock)
+                    {
+                        if (tempExpiryUtc == myExpiry && tempListeners.Count > 0) shouldClose = true;
+                    }
+                    if (shouldClose) StopTempProbeListeners();
+                });
+            }
+            return result;
+        }
+
+        public void StopTempProbeListeners()
+        {
+            lock (tempLock)
+            {
+                tempExpiryUtc = DateTime.MinValue;
+                foreach (var kv in tempCts)
+                {
+                    try { kv.Value.Cancel(); kv.Value.Dispose(); } catch { }
+                }
+                tempCts.Clear();
+                foreach (var kv in tempListeners)
+                {
+                    try { kv.Value.Close(); } catch { }
+                }
+                tempListeners.Clear();
+            }
+        }
+
+        PortDirectionStats ProbeSinglePort(IPAddress localBindIp, IPAddress targetIp, int targetPort, string nonce, int attempts, int timeoutMs, CancellationToken ct)
+        {
+            var stats = new PortDirectionStats { Sent = attempts };
+            if (IsPortDropped(targetPort) && localBindIp != null && localBindIp.Equals(bindAddress) && targetIp.Equals(bindAddress))
+                return stats;
+
+            long sumRtt = 0;
+            long minRtt = long.MaxValue;
+            long maxRtt = 0;
+
+            using (var cli = CreateBoundUdp(localBindIp ?? IPAddress.Any, 0, timeoutMs))
+            {
+                var targetEp = new IPEndPoint(targetIp, targetPort);
+                for (int seq = 1; seq <= attempts; seq++)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    string expectedPrefix = "SCCT_ECHO_ACK|" + targetPort + "|" + seq + "|" + nonce;
+                    byte[] req = Encoding.UTF8.GetBytes("SCCT_ECHO_REQ|" + targetPort + "|" + seq + "|" + nonce);
+                    var sw = Stopwatch.StartNew();
+                    try
+                    {
+                        cli.Send(req, req.Length, targetEp);
+                        var rem = new IPEndPoint(IPAddress.Any, 0);
+                        while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
+                        {
+                            int remain = Math.Max(50, timeoutMs - (int)sw.ElapsedMilliseconds);
+                            cli.Client.ReceiveTimeout = remain;
+                            byte[] pkt = cli.Receive(ref rem);
+                            string txt = Encoding.UTF8.GetString(pkt).Trim();
+                            if (rem.Address.Equals(targetIp) && rem.Port == targetPort && txt == expectedPrefix)
+                            {
+                                sw.Stop();
+                                long ms = sw.ElapsedMilliseconds;
+                                stats.Received++;
+                                sumRtt += ms;
+                                if (ms < minRtt) minRtt = ms;
+                                if (ms > maxRtt) maxRtt = ms;
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            if (stats.Received > 0)
+            {
+                stats.MinRttMs = minRtt == long.MaxValue ? 0 : minRtt;
+                stats.MaxRttMs = maxRtt;
+                stats.AvgRttMs = (long)Math.Round((double)sumRtt / stats.Received);
+            }
+            return stats;
+        }
+
+        string RunReverseProbes(IPAddress targetIp, string nonce)
+        {
+            IPAddress sourceIp = bindAddress.Equals(IPAddress.Any) ? null : bindAddress;
+            var results = new PortDirectionStats[ports.Length];
+            var tasks = new Task[ports.Length];
+            for (int i = 0; i < ports.Length; i++)
+            {
+                int idx = i;
+                int p = ports[idx];
+                tasks[idx] = Task.Run(() =>
+                {
+                    results[idx] = ProbeSinglePort(sourceIp, targetIp, p, nonce, 3, 450, CancellationToken.None);
+                });
+            }
+            Task.WaitAll(tasks);
+
+            var sb = new StringBuilder();
+            sb.Append("SCCT_PORT_PROBE_REV_RESULT|").Append(nonce);
+            for (int i = 0; i < ports.Length; i++)
+            {
+                var st = results[i] ?? new PortDirectionStats { Sent = 3 };
+                sb.Append('|').Append(ports[i]).Append('=').Append(st.Received).Append('/').Append(st.Sent).Append(':').Append(st.AvgRttMs);
+            }
+            return sb.ToString();
+        }
+
+        public async Task<ParitySyncResult> SendParitySyncAsync(IPAddress localBindIp, IPAddress peerIp, LocalSnapshot localSnap, int timeoutMs, CancellationToken ct)
+        {
+            return await Task.Run(() =>
+            {
+                var res = new ParitySyncResult();
+                try
+                {
+                    using (var cli = CreateBoundUdp(localBindIp ?? IPAddress.Any, 0, Math.Min(timeoutMs, 1000)))
+                    {
+                        string payload = "SCCT_PARITY_PING\n" + (localSnap != null ? localSnap.Serialize() : "");
+                        byte[] req = Encoding.UTF8.GetBytes(payload);
+                        var targetEp = new IPEndPoint(peerIp, ports[0]);
+                        var sw = Stopwatch.StartNew();
+                        cli.Send(req, req.Length, targetEp);
+
+                        var rem = new IPEndPoint(IPAddress.Any, 0);
+                        while (sw.ElapsedMilliseconds < timeoutMs && !ct.IsCancellationRequested)
+                        {
+                            int remain = Math.Max(50, timeoutMs - (int)sw.ElapsedMilliseconds);
+                            cli.Client.ReceiveTimeout = Math.Min(remain, 1000);
+                            try
+                            {
+                                byte[] pkt = cli.Receive(ref rem);
+                                if (rem.Address.Equals(peerIp) && rem.Port == ports[0])
+                                {
+                                    string text = Encoding.UTF8.GetString(pkt);
+                                    if (text.StartsWith("SCCT_PARITY_PONG", StringComparison.Ordinal))
+                                    {
+                                        sw.Stop();
+                                        res.Ok = true;
+                                        res.RttMs = sw.ElapsedMilliseconds;
+                                        res.RemoteMap = LocalSnapshot.ParseMap(text);
+                                        return res;
+                                    }
+                                }
+                            }
+                            catch (SocketException se)
+                            {
+                                if (se.SocketErrorCode != SocketError.TimedOut) throw;
+                            }
+                        }
+                        res.Error = "Aucune reponse sur UDP " + ports[0] + " (timeout " + timeoutMs + " ms).";
+                    }
+                }
+                catch (Exception ex) { res.Error = ex.Message; }
+                return res;
+            }, ct);
+        }
+
+        public async Task<PortProbeReport> RunBidirectionalPortProbeAsync(IPAddress localBindIp, IPAddress peerIp, bool localPublicProfile, CancellationToken ct)
+        {
+            return await Task.Run(() =>
+            {
+                var report = new PortProbeReport
+                {
+                    LocalIp = localBindIp != null ? localBindIp.ToString() : "",
+                    PeerIp = peerIp != null ? peerIp.ToString() : "",
+                    TimestampUtc = DateTime.UtcNow
+                };
+
+                if (peerIp == null)
+                {
+                    report.Error = "IP ami invalide.";
+                    return report;
+                }
+
+                if (isGameOrEnhancerRunning())
+                {
+                    report.BusyGameRunning = true;
+                    report.Error = "Ferme le jeu et l'enhancer avant de lancer le test des ports UDP 9100/9103/9104.";
+                    return report;
+                }
+
+                string nonce = Guid.NewGuid().ToString("N").Substring(0, 10);
+                var localBindStatus = OpenTempProbeListeners(15000);
+                var remoteBindStatus = new Dictionary<int, bool>();
+                remoteBindStatus[ports[0]] = true;
+
+                try
+                {
+                    using (var ctrl = CreateBoundUdp(localBindIp ?? IPAddress.Any, 0, 1500))
+                    {
+                        var peerCtrlEp = new IPEndPoint(peerIp, ports[0]);
+
+                        // 1. Demander a l'ami d'ouvrir ses listeners temporaires (9100, 9103, 9104)
+                        string readyMsg = null;
+                        byte[] openReq = Encoding.UTF8.GetBytes("SCCT_PORT_PROBE_OPEN|" + nonce);
+                        for (int tries = 0; tries < 2 && readyMsg == null && !ct.IsCancellationRequested; tries++)
+                        {
+                            ctrl.Send(openReq, openReq.Length, peerCtrlEp);
+                            var sw = Stopwatch.StartNew();
+                            var rem = new IPEndPoint(IPAddress.Any, 0);
+                            while (sw.ElapsedMilliseconds < 1500 && !ct.IsCancellationRequested)
+                            {
+                                try
+                                {
+                                    ctrl.Client.ReceiveTimeout = Math.Max(100, 1500 - (int)sw.ElapsedMilliseconds);
+                                    byte[] pkt = ctrl.Receive(ref rem);
+                                    if (!rem.Address.Equals(peerIp) || rem.Port != ports[0]) continue;
+                                    string txt = Encoding.UTF8.GetString(pkt).Trim();
+                                    if (txt == "SCCT_PORT_PROBE_BUSY|" + nonce)
+                                    {
+                                        report.BusyGameRunning = true;
+                                        report.Error = "L'ami a deja le jeu/enhancer ouvert : test des ports 9100/9103/9104 impossible maintenant.";
+                                        return report;
+                                    }
+                                    if (txt.StartsWith("SCCT_PORT_PROBE_READY|" + nonce, StringComparison.Ordinal))
+                                    {
+                                        readyMsg = txt;
+                                        break;
+                                    }
+                                }
+                                catch (SocketException se)
+                                {
+                                    if (se.SocketErrorCode != SocketError.TimedOut) throw;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (readyMsg == null)
+                        {
+                            report.Error = "Aucune reponse de l'ami sur UDP " + ports[0] + " (SCCTFirstTry.exe v3.2.0 ouvert des 2 cotes ? Pare-feu ?).";
+                            return report;
+                        }
+
+                        string[] rParts = readyMsg.Split('|');
+                        for (int i = 2; i < rParts.Length; i++)
+                        {
+                            int eq = rParts[i].IndexOf('=');
+                            if (eq > 0)
+                            {
+                                int rp;
+                                if (int.TryParse(rParts[i].Substring(0, eq), out rp))
+                                    remoteBindStatus[rp] = rParts[i].Substring(eq + 1).Equals("OK", StringComparison.OrdinalIgnoreCase);
+                            }
+                        }
+
+                        // 2. Sondes forward (moi -> ami) en parallele sur les 4 ports
+                        var fwdMap = new Dictionary<int, PortDirectionStats>();
+                        var fwdResults = new PortDirectionStats[ports.Length];
+                        var fwdTasks = new Task[ports.Length];
+                        for (int i = 0; i < ports.Length; i++)
+                        {
+                            int idx = i;
+                            int p = ports[idx];
+                            bool rBind = true;
+                            if (p != ports[0]) remoteBindStatus.TryGetValue(p, out rBind);
+                            fwdTasks[idx] = Task.Run(() =>
+                            {
+                                fwdResults[idx] = rBind
+                                    ? ProbeSinglePort(localBindIp, peerIp, p, nonce, 3, 450, ct)
+                                    : new PortDirectionStats { Sent = 3 };
+                            });
+                        }
+                        Task.WaitAll(fwdTasks);
+                        for (int i = 0; i < ports.Length; i++) fwdMap[ports[i]] = fwdResults[i];
+
+                        // 3. Sondes reverse (ami -> moi) via le port de controle 9106
+                        var revMap = new Dictionary<int, PortDirectionStats>();
+                        byte[] revReq = Encoding.UTF8.GetBytes("SCCT_PORT_PROBE_REVERSE|" + nonce);
+                        ctrl.Send(revReq, revReq.Length, peerCtrlEp);
+
+                        string revResp = null;
+                        var revSw = Stopwatch.StartNew();
+                        var revRem = new IPEndPoint(IPAddress.Any, 0);
+                        while (revSw.ElapsedMilliseconds < 9000 && !ct.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                ctrl.Client.ReceiveTimeout = Math.Max(100, Math.Min(1000, 9000 - (int)revSw.ElapsedMilliseconds));
+                                byte[] pkt = ctrl.Receive(ref revRem);
+                                if (!revRem.Address.Equals(peerIp) || revRem.Port != ports[0]) continue;
+                                string txt = Encoding.UTF8.GetString(pkt).Trim();
+                                if (txt.StartsWith("SCCT_PORT_PROBE_REV_RESULT|" + nonce, StringComparison.Ordinal))
+                                {
+                                    revResp = txt;
+                                    break;
+                                }
+                            }
+                            catch (SocketException se)
+                            {
+                                if (se.SocketErrorCode != SocketError.TimedOut) throw;
+                            }
+                        }
+
+                        if (!string.IsNullOrEmpty(revResp))
+                        {
+                            string[] rp = revResp.Split('|');
+                            for (int i = 2; i < rp.Length; i++)
+                            {
+                                int eq = rp[i].IndexOf('=');
+                                if (eq <= 0) continue;
+                                int pNum;
+                                if (!int.TryParse(rp[i].Substring(0, eq), out pNum)) continue;
+                                string val = rp[i].Substring(eq + 1); // recv/sent:avg
+                                int colon = val.IndexOf(':');
+                                string frac = colon >= 0 ? val.Substring(0, colon) : val;
+                                string avgS = colon >= 0 ? val.Substring(colon + 1) : "0";
+                                int slash = frac.IndexOf('/');
+                                int recv = 0, sent = 3;
+                                long avg = 0;
+                                if (slash > 0)
+                                {
+                                    int.TryParse(frac.Substring(0, slash), out recv);
+                                    int.TryParse(frac.Substring(slash + 1), out sent);
+                                }
+                                long.TryParse(avgS, out avg);
+                                revMap[pNum] = new PortDirectionStats { Sent = sent, Received = recv, AvgRttMs = avg, MinRttMs = avg, MaxRttMs = avg };
+                            }
+                        }
+
+                        // 4. Construire le rapport detaille et diagnostic exact par port / cote
+                        var summaryParts = new List<string>();
+                        var blockedParts = new List<string>();
+                        bool allOk = true;
+
+                        foreach (var p in ports)
+                        {
+                            bool lBind = true;
+                            if (p != ports[0]) localBindStatus.TryGetValue(p, out lBind);
+                            bool rBind = true;
+                            if (p != ports[0]) remoteBindStatus.TryGetValue(p, out rBind);
+
+                            PortDirectionStats fwd = fwdMap.ContainsKey(p) ? fwdMap[p] : new PortDirectionStats { Sent = 3 };
+                            PortDirectionStats rev = revMap.ContainsKey(p) ? revMap[p] : new PortDirectionStats { Sent = 3 };
+
+                            var entry = new PortProbeEntry
+                            {
+                                Port = p,
+                                Label = Constants.PortLabel(p),
+                                LocalBindOk = lBind,
+                                RemoteBindOk = rBind,
+                                Forward = fwd,
+                                Reverse = rev
+                            };
+
+                            if (!entry.Ok)
+                            {
+                                allOk = false;
+                                string reason;
+                                if (!lBind && !rBind) reason = "Port occupe des 2 cotes";
+                                else if (!lBind) reason = "Port occupe sur TON PC";
+                                else if (!rBind) reason = "Port occupe chez l'AMI";
+                                else if (!fwd.Ok && !rev.Ok) reason = "Bloque des 2 cotes (pare-feu / profil Public / antivirus)";
+                                else if (!fwd.Ok) reason = fwd.Received == 0
+                                    ? "Bloque cote AMI (entree UDP " + p + " : pare-feu/antivirus)"
+                                    : "Perte paquets moi->ami (" + fwd.LossPct + "%)";
+                                else reason = rev.Received == 0
+                                    ? "Bloque sur TON PC (entree UDP " + p + (localPublicProfile ? ", profil reseau PUBLIC !" : ", pare-feu/antivirus") + ")"
+                                    : "Perte paquets ami->moi (" + rev.LossPct + "%)";
+                                entry.DiagnosticText = reason;
+                                blockedParts.Add("UDP " + p + " (" + entry.Label + "): " + reason);
+                            }
+                            else
+                            {
+                                long avgBoth = (long)Math.Round((fwd.AvgRttMs + rev.AvgRttMs) / 2.0);
+                                summaryParts.Add(p + ":" + avgBoth + "ms(0%)");
+                            }
+
+                            if (!entry.Ok)
+                                summaryParts.Add(p + ":KO");
+                            report.Entries.Add(entry);
+                        }
+
+                        report.Tested = true;
+                        report.AllOk = allOk;
+                        report.Summary = string.Join(",", summaryParts.ToArray());
+                        report.BlockedDetails = string.Join(" | ", blockedParts.ToArray());
+
+                        // 5. Commit cote ami si 4/4 OK dans les 2 sens, puis fermeture propre des listeners
+                        if (allOk)
+                        {
+                            byte[] commit = Encoding.UTF8.GetBytes("SCCT_PORT_PROBE_COMMIT|" + nonce + "|1|" + report.Summary);
+                            ctrl.Send(commit, commit.Length, peerCtrlEp);
+                        }
+                        byte[] closeReq = Encoding.UTF8.GetBytes("SCCT_PORT_PROBE_CLOSE|" + nonce);
+                        ctrl.Send(closeReq, closeReq.Length, peerCtrlEp);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    report.Error = "Erreur sonde ports : " + ex.Message;
+                }
+                finally
+                {
+                    StopTempProbeListeners();
+                }
+
+                return report;
+            }, ct);
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            running = false;
+            try { if (serverCts != null) { serverCts.Cancel(); serverCts.Dispose(); } } catch { }
+            StopTempProbeListeners();
+            try { if (parityServer != null) parityServer.Close(); } catch { }
+        }
+    }
+
+    class ParityResult
+    {
+        public bool PeerConnected = true;
+        public List<string> LocalBlockers = new List<string>();
+        public List<string> RemoteBlockers = new List<string>();
+        public List<string> CrossBlockers = new List<string>();
+        public List<string> Infos = new List<string>();
+
+        public List<string> AllDiffs
+        {
+            get
+            {
+                var all = new List<string>();
+                all.AddRange(LocalBlockers);
+                all.AddRange(RemoteBlockers);
+                all.AddRange(CrossBlockers);
+                return all;
+            }
+        }
+
+        public bool Player1Ok { get { return LocalBlockers.Count == 0; } }
+        public bool Player2Ok { get { return PeerConnected && RemoteBlockers.Count == 0; } }
+        public bool Parity2Of2Ready
+        {
+            get { return PeerConnected && LocalBlockers.Count == 0 && RemoteBlockers.Count == 0 && CrossBlockers.Count == 0; }
+        }
+
+        public string BannerText
+        {
+            get
+            {
+                string j1 = Player1Ok ? "OK" : ("KO (" + LocalBlockers.Count + ")");
+                string j2 = !PeerConnected ? "EN ATTENTE" : (Player2Ok ? "OK" : ("KO (" + RemoteBlockers.Count + ")"));
+                string state = Parity2Of2Ready
+                    ? "PARITE 2/2 PRETE"
+                    : (!PeerConnected ? "EN ATTENTE DU JOUEUR 2" : ("BLOQUEE (" + AllDiffs.Count + " ecart(s))"));
+                return "Joueur 1 (Toi) : " + j1 + "  |  Joueur 2 (Ami) : " + j2 + "  |  " + state;
+            }
+        }
+    }
+
     static class ParityEvaluator
     {
         public static void Evaluate(LocalSnapshot l, Dictionary<string, string> r, out List<string> diffs, out List<string> infos)
         {
-            diffs = new List<string>();
-            infos = new List<string>();
+            var res = EvaluateDetailed(l, r);
+            diffs = res.AllDiffs;
+            infos = res.Infos;
+        }
+
+        public static ParityResult EvaluateDetailed(LocalSnapshot l, Dictionary<string, string> r)
+        {
+            var res = new ParityResult();
+            if (r == null || r.Count == 0)
+            {
+                res.PeerConnected = false;
+                if (l == null || !l.GameFound) res.LocalBlockers.Add("Dossier du jeu introuvable de ton cote !");
+                if (l != null && !l.RadminOk) res.LocalBlockers.Add(string.IsNullOrEmpty(l.RadminDetail) ? "Radmin VPN non pret sur ton PC !" : l.RadminDetail);
+                return res;
+            }
 
             if (l == null || !l.GameFound)
-                diffs.Add("Dossier du jeu introuvable de ton cote !");
+                res.LocalBlockers.Add("Dossier du jeu introuvable de ton cote !");
 
-            string rGameFound;
-            if (r.TryGetValue("game_found", out rGameFound) && rGameFound != "1")
-                diffs.Add("Dossier du jeu introuvable chez l'ami !");
+            string rGameFound = Get(r, "game_found");
+            if (string.IsNullOrEmpty(rGameFound))
+                res.RemoteBlockers.Add("Champ game_found absent chez l'ami !");
+            else if (rGameFound != "1")
+                res.RemoteBlockers.Add("Dossier du jeu introuvable chez l'ami !");
 
-            string rVer;
-            if (r.TryGetValue("client_ver", out rVer) && !string.IsNullOrEmpty(rVer) && rVer != Constants.ClientVersion)
-                infos.Add("Version client differente (toi=v" + Constants.ClientVersion + ", ami=v" + rVer + ") : certains controles v3.1.0 peuvent etre absents cote ami.");
+            string rVer = Get(r, "client_ver");
+            if (string.IsNullOrEmpty(rVer) || rVer != Constants.ClientVersion)
+                res.CrossBlockers.Add("Version client incompatible (toi=v" + Constants.ClientVersion + ", ami=v" + (string.IsNullOrEmpty(rVer) ? "?" : rVer) + ") — mettez a jour SCCTFirstTry.exe en v" + Constants.ClientVersion + " des 2 cotes !");
 
-            if (Get(r, "mod_ver") != l.ModVersion)
-                diffs.Add("Mod different (toi=v" + l.ModVersion + " / ami=v" + Get(r, "mod_ver") + ")");
+            // 1. Verrouillage Radmin VPN (obligatoire des 2 cotes, comparaison canonique IPv4)
+            string lAdRaw = l != null ? (l.AdapterIp ?? "").Trim() : "";
+            string lFrRaw = l != null ? (l.FriendIp ?? "").Trim() : "";
+            string rAdRaw = Get(r, "adapter_ip").Trim();
+            string rFrRaw = Get(r, "friend_ip").Trim();
+            string lAdIp = RadminHelper.CanonicalIp(lAdRaw);
+            if (string.IsNullOrEmpty(lAdIp)) lAdIp = lAdRaw;
+            string lFrIp = RadminHelper.CanonicalIp(lFrRaw);
+            if (string.IsNullOrEmpty(lFrIp)) lFrIp = lFrRaw;
+            string rAdIp = RadminHelper.CanonicalIp(rAdRaw);
+            if (string.IsNullOrEmpty(rAdIp)) rAdIp = rAdRaw;
+            string rFrIp = RadminHelper.CanonicalIp(rFrRaw);
+            if (string.IsNullOrEmpty(rFrIp)) rFrIp = rFrRaw;
 
-            if (l.EnhancedActive || l.EnhancedScanIncomplete)
-                diffs.Add("EnhancedSCCT/conflit ACTIF sur ton PC" + (l.EnhancedScanIncomplete ? " (scan incomplet)" : "") + " — clique 1. Preparer !");
+            if (l != null)
+            {
+                if (RadminHelper.IsPrivateLanIp(lAdIp))
+                    res.LocalBlockers.Add("Carte LAN/Wi-Fi (" + lAdIp + ") selectionnee sur ton PC au lieu de Radmin VPN (26.x.x.x) !");
+                else if (!l.RadminOk || !RadminHelper.IsRadminIp(lAdIp))
+                    res.LocalBlockers.Add(string.IsNullOrEmpty(l.RadminDetail) ? "Radmin VPN inactif/invalide sur ton PC (26.x.x.x requis) !" : l.RadminDetail);
+            }
+
+            if (RadminHelper.IsPrivateLanIp(rAdIp))
+                res.RemoteBlockers.Add("Carte LAN/Wi-Fi (" + rAdIp + ") selectionnee chez l'ami au lieu de Radmin VPN (26.x.x.x) !");
+            else if (Get(r, "radmin_ok") != "1" || !RadminHelper.IsRadminIp(rAdIp))
+                res.RemoteBlockers.Add("Radmin VPN inactif/invalide chez l'ami (IP=" + (string.IsNullOrEmpty(rAdIp) ? "absente" : rAdIp) + ", svc=" + Get(r, "radmin_svc") + ") !");
+
+            // 2. Croisement reseau exact
+            if (!string.IsNullOrEmpty(lAdIp) && !string.IsNullOrEmpty(rAdIp) && lAdIp == rAdIp)
+                res.CrossBlockers.Add("IP Radmin identique des 2 cotes (" + lAdIp + ") !");
+            if (!string.IsNullOrEmpty(lAdIp) && !string.IsNullOrEmpty(rFrIp) && lAdIp != rFrIp)
+                res.CrossBlockers.Add("Faute de frappe IP cote AMI : il vise " + rFrIp + " mais ton IP Radmin est " + lAdIp + " !");
+            else if (string.IsNullOrEmpty(rFrIp))
+                res.CrossBlockers.Add("L'ami n'a pas saisi ton IP Radmin (" + lAdIp + ") dans son client !");
+
+            if (!string.IsNullOrEmpty(rAdIp) && !string.IsNullOrEmpty(lFrIp) && lFrIp != rAdIp)
+                res.CrossBlockers.Add("Faute de frappe IP sur TON PC : tu vises " + lFrIp + " mais l'IP Radmin de l'ami est " + rAdIp + " !");
+            else if (string.IsNullOrEmpty(lFrIp))
+                res.CrossBlockers.Add("Tu n'as pas saisi l'IP Radmin de l'ami (" + rAdIp + ") !");
+
+            bool rUnicast = (Get(r, "inject_unicast") == "1");
+            if (l != null)
+            {
+                if (!r.ContainsKey("inject_unicast"))
+                    res.CrossBlockers.Add("Champ inject_unicast absent chez l'ami (mets a jour en v3.2.0) !");
+                else if (l.InjectUnicast != rUnicast)
+                    res.CrossBlockers.Add("Config inject_unicast differente (toi=" + (l.InjectUnicast ? "ON" : "OFF") + ", ami=" + (rUnicast ? "ON" : "OFF") + ") !");
+                else if (!l.InjectUnicast)
+                    res.Infos.Add("inject_unicast est OFF des 2 cotes (recommande ON sur Radmin VPN).");
+            }
+
+            // 3. Sondes reelles des 4 ports UDP (9106 / 9100 / 9103 / 9104)
+            if (l != null)
+            {
+                if (!l.PortsTested)
+                    res.LocalBlockers.Add("Ports UDP 9106/9100/9103/9104 non testes — clique '2. Tester parite & ports' !");
+                else if (!l.PortsOk)
+                    res.CrossBlockers.Add("Ports UDP bloques : " + (string.IsNullOrEmpty(l.PortsDetail) ? l.PortsSummary : l.PortsDetail));
+            }
+            if (Get(r, "ports_ok") != "1")
+            {
+                if (Get(r, "ports_tested") != "1")
+                    res.RemoteBlockers.Add("Ports UDP non valides cote ami — lancez '2. Tester parite & ports' !");
+                else
+                    res.CrossBlockers.Add("Sonde ports KO cote ami (" + Get(r, "ports_summary") + ") !");
+            }
+
+            // 4. Role Hote / Client synchronise
+            string lRole = l != null ? Constants.NormalizeRole(l.Role) : Constants.RoleHost;
+            string rRoleRaw = Get(r, "role").Trim().ToLowerInvariant();
+            if (rRoleRaw != Constants.RoleHost && rRoleRaw != Constants.RoleClient)
+            {
+                res.CrossBlockers.Add("Role Hote/Client absent chez l'ami (mets a jour en v3.2.0) !");
+            }
+            else if (lRole == rRoleRaw)
+            {
+                string label = lRole == Constants.RoleHost ? "HOTE" : "CLIENT";
+                res.CrossBlockers.Add("Conflit de role : les 2 joueurs sont en mode " + label + " ! Un joueur doit etre Hote et l'autre Client.");
+            }
+
+            // 5. Mod, conflits disque, enhancer & cartes
+            if (l != null && Get(r, "mod_ver") != l.ModVersion)
+                res.CrossBlockers.Add("Mod different (toi=v" + l.ModVersion + " / ami=v" + Get(r, "mod_ver") + ")");
+
+            if (l != null && (l.EnhancedActive || l.EnhancedScanIncomplete))
+                res.LocalBlockers.Add("EnhancedSCCT/conflit ACTIF sur ton PC" + (l.EnhancedScanIncomplete ? " (scan incomplet)" : "") + " — clique 1. Preparer !");
             if (Get(r, "enhanced_active") == "1")
-                diffs.Add("EnhancedSCCT/conflit ACTIF chez l'ami" + (Get(r, "enhanced_incomplete") == "1" ? " (scan incomplet)" : "") + " — il doit cliquer 1. Preparer !");
+                res.RemoteBlockers.Add("EnhancedSCCT/conflit ACTIF chez l'ami" + (Get(r, "enhanced_incomplete") == "1" ? " (scan incomplet)" : "") + " — il doit cliquer 1. Preparer !");
 
-            if (l.RemasterActive || Get(r, "remaster_on") == "1")
-                diffs.Add("Remaster AVIFIL32 actif (toi=" + (l.RemasterActive ? "ON" : "OFF") + ", ami=" + (Get(r, "remaster_on") == "1" ? "ON" : "OFF") + ") — desactiver des 2 cotes !");
+            if (l != null && l.RemasterActive)
+                res.LocalBlockers.Add("Remaster AVIFIL32 actif sur ton PC — clique 1. Preparer !");
+            if (Get(r, "remaster_on") == "1")
+                res.RemoteBlockers.Add("Remaster AVIFIL32 actif chez l'ami — il doit cliquer 1. Preparer !");
 
-            if (l.AudioLeftoversActive || Get(r, "audio_leftovers") == "1")
-                diffs.Add("Restes audio dsound/alsoft presents (toi=" + (l.AudioLeftoversActive ? "ON" : "OFF") + ", ami=" + (Get(r, "audio_leftovers") == "1" ? "ON" : "OFF") + ") — cliquez 1. Preparer !");
+            if (l != null && l.AudioLeftoversActive)
+                res.LocalBlockers.Add("Restes audio dsound/alsoft presents sur ton PC — clique 1. Preparer !");
+            if (Get(r, "audio_leftovers") == "1")
+                res.RemoteBlockers.Add("Restes audio dsound/alsoft presents chez l'ami — il doit cliquer 1. Preparer !");
 
-            if (!(l.EnhancerPresent && l.EnhancerHashOk))
-                diffs.Add("scct_coop_enhancer-1.3.0.exe absent/invalide sur ton PC !");
+            if (l != null && !(l.EnhancerPresent && l.EnhancerHashOk))
+                res.LocalBlockers.Add("scct_coop_enhancer-1.3.0.exe absent/invalide sur ton PC !");
             if (Get(r, "enhancer_ok") != "1")
-                diffs.Add("scct_coop_enhancer-1.3.0.exe absent/invalide chez l'ami !");
+                res.RemoteBlockers.Add("scct_coop_enhancer-1.3.0.exe absent/invalide chez l'ami !");
 
             string rMapsCountStr;
             if (r.TryGetValue("coop_maps", out rMapsCountStr))
             {
                 int rMaps = 0; int.TryParse(rMapsCountStr, out rMaps);
-                if (rMaps < 11) diffs.Add("Cartes *_COOP.scl insuffisantes chez l'ami (" + rMaps + ").");
+                if (rMaps < 11) res.RemoteBlockers.Add("Cartes *_COOP.scl insuffisantes chez l'ami (" + rMaps + ").");
             }
-            if (l.CoopMapCount < 11)
-                diffs.Add("Cartes *_COOP.scl insuffisantes sur ton PC (" + l.CoopMapCount + ").");
+            if (l != null && l.CoopMapCount < 11)
+                res.LocalBlockers.Add("Cartes *_COOP.scl insuffisantes sur ton PC (" + l.CoopMapCount + ").");
 
-            CompareHash(diffs, "maps_hash", "Cartes *_COOP.scl", l.MapsHash, r);
-            string rBakHash;
-            bool hasRBak = r.TryGetValue("exe_bak_hash", out rBakHash);
-            if (rVer == "3.0.0" && hasRBak && !string.IsNullOrEmpty(rBakHash) && !string.IsNullOrEmpty(l.ExeBakHash)
-                && !rBakHash.Equals(l.ExeBakHash, StringComparison.OrdinalIgnoreCase)
-                && !string.IsNullOrEmpty(l.ExeHash)
-                && rBakHash.Equals(l.ExeHash, StringComparison.OrdinalIgnoreCase))
+            if (l != null)
             {
-                infos.Add("exe_bak_hash v3.0.0 correspond a splintercell3.exe (fallback v3.0.0 sans .bak).");
-            }
-            else
-            {
-                CompareHash(diffs, "exe_bak_hash", "splintercell3.exe.bak", l.ExeBakHash, r);
-            }
-            CompareHash(diffs, "echelon_hash", "Echelon.u", l.EchelonHash, r);
-            CompareHash(diffs, "engine_hash", "Engine.u", l.EngineHash, r);
+                CompareHash(res, "maps_hash", "Cartes *_COOP.scl", l.MapsHash, r);
+                CompareHash(res, "exe_bak_hash", "splintercell3.exe.bak", l.ExeBakHash, r);
+                CompareHash(res, "echelon_hash", "Echelon.u", l.EchelonHash, r);
+                CompareHash(res, "engine_hash", "Engine.u", l.EngineHash, r);
+                CompareHash(res, "exe_hash", "splintercell3.exe", l.ExeHash, r);
+                CompareHash(res, "core_hash", "Core.u", l.CoreHash, r);
+                CompareHash(res, "echelon_menus_hash", "EchelonMenus.u", l.EchelonMenusHash, r);
+                CompareHash(res, "echelon_char_hash", "EchelonCharacter.u", l.EchelonCharacterHash, r);
+                CompareHash(res, "echelon_ingr_hash", "EchelonIngredient.u", l.EchelonIngredientHash, r);
+                CompareHash(res, "echelon_pat_hash", "EchelonPattern.u", l.EchelonPatternHash, r);
 
-            // exe_hash (nouveau v3.1.0, retro-compatible v3.0.0)
-            string rExeHash;
-            if (r.TryGetValue("exe_hash", out rExeHash))
-                CompareHash(diffs, "exe_hash", "splintercell3.exe", l.ExeHash, r);
-            else
-                infos.Add("exe_hash absent chez l'ami (client v3.0.0).");
+                if (l.ExeLaaEnabled) res.LocalBlockers.Add("Flag LAA actif sur ton PC — clique 1. Preparer !");
+                if (Get(r, "laa") == "1") res.RemoteBlockers.Add("Flag LAA actif chez l'ami — il doit cliquer 1. Preparer !");
 
-            string rLaa = Get(r, "laa");
-            if (l.ExeLaaEnabled || rLaa == "1")
-                diffs.Add("Flag LAA actif (toi=" + (l.ExeLaaEnabled ? "ON" : "OFF") + ", ami=" + (rLaa == "1" ? "ON" : "OFF") + ") — cliquez 1. Preparer pour aligner stock !");
+                if (!l.IniAuditOk) res.LocalBlockers.Add("Config INI jeu non normalisee sur ton PC (" + (string.IsNullOrEmpty(l.IniIssues) ? "voir check" : l.IniIssues) + ") — clique 1. Preparer !");
+                if (!r.ContainsKey("ini_ok"))
+                    res.RemoteBlockers.Add("Champ ini_ok absent chez l'ami (v3.2.0 requis) !");
+                else if (Get(r, "ini_ok") != "1")
+                    res.RemoteBlockers.Add("Config INI jeu non normalisee chez l'ami (" + Get(r, "ini_issues") + ") — il doit cliquer 1. Preparer !");
 
-            if (!l.SteamRunning) diffs.Add("Steam ferme sur ton PC !");
-            if (Get(r, "steam") != "1") diffs.Add("Steam ferme chez l'ami !");
+                if (!l.SteamRunning) res.LocalBlockers.Add("Steam ferme sur ton PC !");
+                if (Get(r, "steam") != "1") res.RemoteBlockers.Add("Steam ferme chez l'ami !");
 
-            if (!l.FirewallGameOk) diffs.Add("Pare-feu jeu KO sur ton PC !");
-            if (!l.FirewallEnhancerOk) diffs.Add("Pare-feu enhancer KO sur ton PC !");
-            if (Get(r, "fw_game") != "1") diffs.Add("Pare-feu jeu KO chez l'ami !");
-            if (Get(r, "fw_enh") != "1") diffs.Add("Pare-feu enhancer KO chez l'ami !");
-            if (!l.FirewallSelfOk) infos.Add("Pare-feu parite UDP 9106 manquant sur ton PC (clique 1. Preparer).");
-            string rFwSelf;
-            if (r.TryGetValue("fw_self", out rFwSelf) && rFwSelf != "1")
-                infos.Add("Pare-feu parite UDP 9106 manquant chez l'ami.");
+                if (!l.FirewallGameOk) res.LocalBlockers.Add("Pare-feu jeu KO sur ton PC !");
+                if (!l.FirewallEnhancerOk) res.LocalBlockers.Add("Pare-feu enhancer KO sur ton PC !");
+                if (Get(r, "fw_game") != "1") res.RemoteBlockers.Add("Pare-feu jeu KO chez l'ami !");
+                if (Get(r, "fw_enh") != "1") res.RemoteBlockers.Add("Pare-feu enhancer KO chez l'ami !");
+                if (!l.FirewallSelfOk) res.LocalBlockers.Add("Pare-feu parite UDP 9106 manquant sur ton PC — clique 1. Preparer !");
+                if (!r.ContainsKey("fw_self") || Get(r, "fw_self") != "1")
+                    res.RemoteBlockers.Add("Pare-feu parite UDP 9106 manquant chez l'ami !");
 
-            string rTick60 = Get(r, "tick60");
-            if (rTick60 != (l.Tick60Desired ? "1" : "0"))
-                diffs.Add("Option 60 Hz differente (toi=" + (l.Tick60Desired ? "60Hz" : "35Hz") + ", ami=" + (rTick60 == "1" ? "60Hz" : "35Hz") + ")");
+                if (l.FirewallPublicActive)
+                    res.Infos.Add("Profil reseau Windows 'Public' actif sur ton PC : verifie que les ports Radmin passent.");
 
-            // WidescreenFix (nouveau v3.1.0, optionnel mais signale si asymetrique)
-            string rWsfOk;
-            if (r.TryGetValue("wsf_ok", out rWsfOk))
-            {
-                bool remoteWsf = (rWsfOk == "1");
-                if (l.WidescreenFixInstalled != remoteWsf)
-                    diffs.Add("Fix Focus (WidescreenFix) asymetrique (toi=" + (l.WidescreenFixInstalled ? "ON" : "OFF") + ", ami=" + (remoteWsf ? "ON" : "OFF") + ")");
-                else if (l.WidescreenFixInstalled)
+                string rTick60 = Get(r, "tick60");
+                if (rTick60 != (l.Tick60Desired ? "1" : "0"))
+                    res.CrossBlockers.Add("Option 60 Hz differente (toi=" + (l.Tick60Desired ? "60Hz" : "35Hz") + ", ami=" + (rTick60 == "1" ? "60Hz" : "35Hz") + ")");
+
+                // 6. WidescreenFix (recommande sur Win10/11, doit matcher des 2 cotes)
+                string rWsfOk;
+                if (r.TryGetValue("wsf_ok", out rWsfOk))
                 {
-                    string rWsfHash;
-                    bool hasWsfHash = r.TryGetValue("wsf_hash", out rWsfHash);
-                    if (!hasWsfHash || string.IsNullOrEmpty(rWsfHash) || string.IsNullOrEmpty(l.WidescreenFixHash))
-                        diffs.Add("Hash WidescreenFix.asi absent/illisible !");
-                    else if (!rWsfHash.Equals(l.WidescreenFixHash, StringComparison.OrdinalIgnoreCase))
-                        diffs.Add("Version WidescreenFix.asi differente (toi=" + l.WidescreenFixHash + ", ami=" + rWsfHash + ")");
-
-                    string rWsfBorder;
-                    if (r.TryGetValue("wsf_borderless", out rWsfBorder))
+                    bool remoteWsf = (rWsfOk == "1");
+                    if (l.WidescreenFixInstalled != remoteWsf)
+                        res.CrossBlockers.Add("Fix Focus (WidescreenFix) asymetrique (toi=" + (l.WidescreenFixInstalled ? "ON" : "OFF") + ", ami=" + (remoteWsf ? "ON" : "OFF") + ")");
+                    else if (l.WidescreenFixInstalled)
                     {
-                        bool remoteBorder = (rWsfBorder == "1");
-                        if (l.WidescreenFixBorderless != remoteBorder)
-                            diffs.Add("Config borderless WidescreenFix differente (toi=" + (l.WidescreenFixBorderless ? "ON" : "OFF") + ", ami=" + (remoteBorder ? "ON" : "OFF") + ")");
-                    }
-                }
-            }
+                        string rWsfHash;
+                        bool hasWsfHash = r.TryGetValue("wsf_hash", out rWsfHash);
+                        if (!hasWsfHash || string.IsNullOrEmpty(rWsfHash) || string.IsNullOrEmpty(l.WidescreenFixHash))
+                            res.CrossBlockers.Add("Hash WidescreenFix.asi absent/illisible !");
+                        else if (!rWsfHash.Equals(l.WidescreenFixHash, StringComparison.OrdinalIgnoreCase))
+                            res.CrossBlockers.Add("Version WidescreenFix.asi differente (toi=" + l.WidescreenFixHash + ", ami=" + rWsfHash + ")");
 
-            // Verification live des qu'AU MOINS UN jeu tourne (fini le blind-spot single-side !)
-            bool rRunning = (Get(r, "game_running") == "1");
-            if (l.GameRunning || rRunning)
-            {
-                if (l.GameRunning)
-                {
-                    if (l.LiveGameProcCount > 1)
-                        diffs.Add("Plusieurs instances de splintercell3.exe ouvertes sur ton PC (" + l.LiveGameProcCount + ") !");
-                    if (l.LiveEnhancedLoaded || l.LiveNetVerPatchedByEnhanced)
-                        diffs.Add("EnhancedSCCT CHARGE EN MEMOIRE sur ton PC (lobby grise !) — ferme le jeu et relance via 1 + 3 !");
-                    else if (l.LiveNetVerReadOk && !l.LiveNetVerOk)
-                        diffs.Add("NetVersion non stock sur ton PC (" + l.LiveNetVerStr + ") — ferme le jeu et relance proprement !");
-                    if (l.LiveRemasterLoaded)
-                        diffs.Add("Remaster AVIFIL32 charge en memoire sur ton PC — ferme le jeu et clique 1. Preparer !");
-                    if (!l.LiveValid)
-                        diffs.Add("Telemetrie live invalide sur ton PC !");
-                    else
-                    {
-                        if (!l.LiveAllHooksOk)
-                            diffs.Add("Tes hooks enhancer sont INACTIFS (" + l.LiveHooksCount + "/3) — clique bouton 3 !");
-                        if (string.IsNullOrEmpty(l.LiveBindIp) || l.LiveBindIp == "0.0.0.0")
-                            diffs.Add("Ton BindIP live est 0.0.0.0 — relance via bouton 3 !");
-                    }
-                    if (!l.LiveModulesScanned)
-                        diffs.Add("Scan des modules charges impossible sur ton PC !");
-                }
-
-                if (rRunning)
-                {
-                    string rModsOk;
-                    if (r.TryGetValue("live_mods_ok", out rModsOk) && rModsOk != "1")
-                        diffs.Add("Scan des modules charges impossible chez l'ami !");
-
-                    string rProcsStr;
-                    int rProcs = 1;
-                    if (r.TryGetValue("live_procs", out rProcsStr) && int.TryParse(rProcsStr, out rProcs) && rProcs > 1)
-                        diffs.Add("Plusieurs instances de splintercell3.exe ouvertes chez l'ami (" + rProcs + ") !");
-
-                    string rEnh;
-                    string rNvEnh;
-                    bool rHasEnh = (r.TryGetValue("live_enhanced", out rEnh) && rEnh == "1")
-                        || (r.TryGetValue("live_netver_enh", out rNvEnh) && rNvEnh == "1");
-                    if (rHasEnh)
-                        diffs.Add("EnhancedSCCT CHARGE EN MEMOIRE chez l'ami (lobby grise !) — il doit fermer le jeu et relancer via 1 + 3 !");
-                    else
-                    {
-                        string rNvRead, rNvOk;
-                        if (r.TryGetValue("live_netver_read", out rNvRead) && rNvRead == "1"
-                            && r.TryGetValue("live_netver_ok", out rNvOk) && rNvOk != "1")
-                            diffs.Add("NetVersion non stock chez l'ami (" + Get(r, "live_netver") + ") — lobby risque d'etre grise !");
-                    }
-
-                    string rRemLive;
-                    if (r.TryGetValue("live_remaster", out rRemLive) && rRemLive == "1")
-                        diffs.Add("Remaster AVIFIL32 charge en memoire chez l'ami !");
-
-                    string rValid;
-                    if (r.TryGetValue("live_valid", out rValid) && rValid != "1")
-                        diffs.Add("Telemetrie live invalide chez l'ami !");
-
-                    string rHook;
-                    if (r.TryGetValue("live_hook", out rHook))
-                    {
-                        if (rHook != "1")
-                            diffs.Add("Hooks enhancer INACTIFS chez l'ami (" + Get(r, "live_hooks") + "/3) — il doit cliquer bouton 3 !");
+                        string rWsfBorder;
+                        if (r.TryGetValue("wsf_borderless", out rWsfBorder))
+                        {
+                            bool remoteBorder = (rWsfBorder == "1");
+                            if (l.WidescreenFixBorderless != remoteBorder)
+                                res.CrossBlockers.Add("Config borderless WidescreenFix differente (toi=" + (l.WidescreenFixBorderless ? "ON" : "OFF") + ", ami=" + (remoteBorder ? "ON" : "OFF") + ")");
+                        }
                     }
                     else
                     {
-                        infos.Add("Champ live_hook absent chez l'ami (v3.0.0 ou telemetrie partielle).");
+                        res.Infos.Add("Fix Focus (Borderless) non installe : recommande des 2 cotes sur Windows 10/11 pour eviter les crashs Alt-Tab.");
+                    }
+                }
+
+                // 7. Verification live croisee (fail-closed sur game_running)
+                if (!r.ContainsKey("game_running"))
+                {
+                    res.RemoteBlockers.Add("Champ game_running absent chez l'ami (v3.2.0 requis) !");
+                    return res;
+                }
+                bool rRunning = (Get(r, "game_running") == "1");
+                if (l.GameRunning || rRunning)
+                {
+                    if (l.GameRunning)
+                    {
+                        if (l.LiveGameProcCount > 1)
+                            res.LocalBlockers.Add("Plusieurs instances de splintercell3.exe ouvertes sur ton PC (" + l.LiveGameProcCount + ") !");
+                        if (l.LiveEnhancedLoaded || l.LiveNetVerPatchedByEnhanced)
+                            res.LocalBlockers.Add("EnhancedSCCT CHARGE EN MEMOIRE sur ton PC (lobby grise !) — ferme le jeu et relance via 1 + 3 !");
+                        else if (l.LiveNetVerReadOk && !l.LiveNetVerOk)
+                            res.LocalBlockers.Add("NetVersion non stock sur ton PC (" + l.LiveNetVerStr + ") — attendu 1.05.157 !");
+                        if (l.LiveRemasterLoaded)
+                            res.LocalBlockers.Add("Remaster AVIFIL32 charge en memoire sur ton PC — ferme le jeu et clique 1. Preparer !");
+                        if (!l.LiveModulesScanned)
+                            res.LocalBlockers.Add("Scan des modules charges impossible sur ton PC !");
+                        if (!l.LiveValid)
+                            res.LocalBlockers.Add("Telemetrie live invalide sur ton PC !");
+                        else
+                        {
+                            if (!l.LiveAllHooksOk)
+                                res.LocalBlockers.Add("Tes hooks enhancer sont INACTIFS (" + l.LiveHooksCount + "/3) — clique bouton 3 !");
+                            if (string.IsNullOrEmpty(l.LiveBindIp) || l.LiveBindIp == "0.0.0.0")
+                                res.LocalBlockers.Add("Ton BindIP live est 0.0.0.0 — relance via bouton 3 !");
+                            else if (!RadminHelper.IsRadminIp(l.LiveBindIp))
+                                res.LocalBlockers.Add("Ton BindIP live (" + l.LiveBindIp + ") n'est PAS une IP Radmin 26.x.x.x !");
+                            else if (!string.IsNullOrEmpty(lAdIp) && l.LiveBindIp != lAdIp)
+                                res.LocalBlockers.Add("Ton BindIP live (" + l.LiveBindIp + ") != adapter_ip (" + lAdIp + ") !");
+
+                            if (l.InjectUnicast)
+                            {
+                                if (!l.LiveCaveEnabled)
+                                    res.LocalBlockers.Add("Cave unicast OFF sur ton PC alors que inject_unicast=ON — relance via bouton 3 !");
+                                else if (!string.IsNullOrEmpty(rAdIp) && l.LiveCaveIp != rAdIp)
+                                    res.CrossBlockers.Add("Ton live_cave_ip (" + l.LiveCaveIp + ") != IP Radmin ami (" + rAdIp + ") !");
+                            }
+                            else if (l.LiveCaveEnabled)
+                            {
+                                res.LocalBlockers.Add("Cave unicast ON sur ton PC alors que inject_unicast=OFF — reclique bouton 3 !");
+                            }
+
+                            if (l.WidescreenFixInstalled && !l.LiveWsfLoaded)
+                                res.LocalBlockers.Add("WidescreenFix.asi non charge en memoire sur ton PC !");
+                        }
                     }
 
-                    string rBind;
-                    if (r.TryGetValue("live_bind", out rBind) && (string.IsNullOrEmpty(rBind) || rBind == "0.0.0.0"))
-                        diffs.Add("BindIP live de l'ami = 0.0.0.0 — il doit relancer via bouton 3 !");
+                    if (rRunning)
+                    {
+                        if (!r.ContainsKey("live_mods_ok") || Get(r, "live_mods_ok") != "1")
+                            res.RemoteBlockers.Add("Scan des modules charges impossible/absent chez l'ami !");
+
+                        string rProcsStr;
+                        int rProcs = 1;
+                        if (r.TryGetValue("live_procs", out rProcsStr) && int.TryParse(rProcsStr, out rProcs) && rProcs > 1)
+                            res.RemoteBlockers.Add("Plusieurs instances de splintercell3.exe ouvertes chez l'ami (" + rProcs + ") !");
+
+                        string rEnh, rNvEnh;
+                        bool rHasEnh = (r.TryGetValue("live_enhanced", out rEnh) && rEnh == "1")
+                            || (r.TryGetValue("live_netver_enh", out rNvEnh) && rNvEnh == "1");
+                        if (rHasEnh)
+                            res.RemoteBlockers.Add("EnhancedSCCT CHARGE EN MEMOIRE chez l'ami (lobby grise !) — il doit fermer le jeu et relancer via 1 + 3 !");
+                        else if (!r.ContainsKey("live_netver_read") || Get(r, "live_netver_read") != "1")
+                            res.RemoteBlockers.Add("NetVersion non lue/absente chez l'ami !");
+                        else if (Get(r, "live_netver_ok") != "1")
+                            res.RemoteBlockers.Add("NetVersion non stock chez l'ami (" + Get(r, "live_netver") + ") — attendu 1.05.157 !");
+
+                        string rRemLive;
+                        if (r.TryGetValue("live_remaster", out rRemLive) && rRemLive == "1")
+                            res.RemoteBlockers.Add("Remaster AVIFIL32 charge en memoire chez l'ami !");
+
+                        if (!r.ContainsKey("live_valid") || Get(r, "live_valid") != "1")
+                            res.RemoteBlockers.Add("Telemetrie live invalide/absente chez l'ami !");
+
+                        if (!r.ContainsKey("live_hook") || Get(r, "live_hook") != "1")
+                            res.RemoteBlockers.Add("Hooks enhancer INACTIFS/absents chez l'ami (" + Get(r, "live_hooks") + "/3) — il doit cliquer bouton 3 !");
+
+                        string rBindRaw = Get(r, "live_bind").Trim();
+                        string rBind = RadminHelper.CanonicalIp(rBindRaw);
+                        if (string.IsNullOrEmpty(rBind)) rBind = rBindRaw;
+                        if (string.IsNullOrEmpty(rBind) || rBind == "0.0.0.0")
+                            res.RemoteBlockers.Add("BindIP live de l'ami = 0.0.0.0 — il doit relancer via bouton 3 !");
+                        else if (!RadminHelper.IsRadminIp(rBind))
+                            res.RemoteBlockers.Add("BindIP live de l'ami (" + rBind + ") n'est PAS une IP Radmin 26.x.x.x !");
+                        else if (!string.IsNullOrEmpty(rAdIp) && rBind != rAdIp)
+                            res.RemoteBlockers.Add("BindIP live de l'ami (" + rBind + ") != adapter_ip ami (" + rAdIp + ") !");
+
+                        string rCave = Get(r, "live_cave");
+                        string rCaveIpRaw = Get(r, "live_cave_ip").Trim();
+                        string rCaveIp = RadminHelper.CanonicalIp(rCaveIpRaw);
+                        if (string.IsNullOrEmpty(rCaveIp)) rCaveIp = rCaveIpRaw;
+                        if (rUnicast)
+                        {
+                            if (rCave != "1")
+                                res.RemoteBlockers.Add("Cave unicast OFF chez l'ami alors que inject_unicast=ON !");
+                            else if (!string.IsNullOrEmpty(lAdIp) && rCaveIp != lAdIp)
+                                res.CrossBlockers.Add("live_cave_ip de l'ami (" + rCaveIp + ") != ton IP Radmin (" + lAdIp + ") !");
+                        }
+                        else if (rCave == "1")
+                        {
+                            res.RemoteBlockers.Add("Cave unicast ON chez l'ami alors que inject_unicast=OFF !");
+                        }
+
+                        if (Get(r, "wsf_ok") == "1" && (!r.ContainsKey("live_wsf") || Get(r, "live_wsf") != "1"))
+                            res.RemoteBlockers.Add("WidescreenFix.asi non charge/absent en memoire chez l'ami !");
+                    }
+
+                    string rTickStr;
+                    int rTick = 0;
+                    bool hasRTick = r.TryGetValue("live_tick", out rTickStr) && int.TryParse(rTickStr, out rTick) && rTick > 0;
+                    if (l.GameRunning && rRunning && l.LiveValid && hasRTick)
+                    {
+                        if (l.LiveTickHz != 0 && l.LiveTickHz != rTick)
+                            res.CrossBlockers.Add("TickHz LIVE different (toi=" + l.LiveTickHz + "Hz, ami=" + rTick + "Hz)");
+                        string rDelta;
+                        if (r.TryGetValue("live_delta", out rDelta) && rDelta != (l.LiveDeltaPatched ? "1" : "0"))
+                            res.CrossBlockers.Add("PeriodDelta LIVE different !");
+                    }
+                    else if (rRunning && hasRTick)
+                    {
+                        int expected = (rTick60 == "1") ? 60 : 35;
+                        if (rTick != expected)
+                            res.RemoteBlockers.Add("TickHz LIVE incoherent chez l'ami (" + rTick + "Hz alors que case 60Hz=" + (rTick60 == "1" ? "ON" : "OFF") + ") !");
+                    }
+                    else if (l.GameRunning && l.LiveValid && l.LiveTickHz > 0)
+                    {
+                        int expected = l.Tick60Desired ? 60 : 35;
+                        if (l.LiveTickHz != expected)
+                            res.LocalBlockers.Add("Ton TickHz LIVE (" + l.LiveTickHz + "Hz) ne correspond pas a ta case 60Hz=" + (l.Tick60Desired ? "ON" : "OFF") + " !");
+                    }
+
+                    if (l.GameRunning != rRunning)
+                    {
+                        res.Infos.Add(l.GameRunning
+                            ? "Jeu ferme chez l'ami : lance aussi de son cote pour valider la parite live complete."
+                            : "Ton jeu est ferme : lance aussi de ton cote pour valider la parite live complete.");
+                    }
                 }
 
-                // Comparaison Tick / PeriodDelta
-                string rTickStr;
-                int rTick = 0;
-                bool hasRTick = r.TryGetValue("live_tick", out rTickStr) && int.TryParse(rTickStr, out rTick) && rTick > 0;
-                if (l.GameRunning && rRunning && l.LiveValid && hasRTick)
-                {
-                    if (l.LiveTickHz != 0 && l.LiveTickHz != rTick)
-                        diffs.Add("TickHz LIVE different (toi=" + l.LiveTickHz + "Hz, ami=" + rTick + "Hz)");
-                    string rDelta;
-                    if (r.TryGetValue("live_delta", out rDelta) && rDelta != (l.LiveDeltaPatched ? "1" : "0"))
-                        diffs.Add("PeriodDelta LIVE different !");
-                }
-                else if (rRunning && hasRTick)
-                {
-                    int expected = (rTick60 == "1") ? 60 : 35;
-                    if (rTick != expected)
-                        diffs.Add("TickHz LIVE incoherent chez l'ami (" + rTick + "Hz alors que case 60Hz=" + (rTick60 == "1" ? "ON" : "OFF") + ") — jeu lance hors bouton 3 ou EnhancedSCCT !");
-                }
-                else if (l.GameRunning && l.LiveValid && l.LiveTickHz > 0)
-                {
-                    int expected = l.Tick60Desired ? 60 : 35;
-                    if (l.LiveTickHz != expected)
-                        diffs.Add("Ton TickHz LIVE (" + l.LiveTickHz + "Hz) ne correspond pas a ta case 60Hz=" + (l.Tick60Desired ? "ON" : "OFF") + " !");
-                }
-
-                if (l.GameRunning != rRunning)
-                {
-                    infos.Add(l.GameRunning
-                        ? "Jeu ferme chez l'ami : lance aussi de son cote pour valider la parite live complete."
-                        : "Ton jeu est ferme : lance aussi de ton cote pour valider la parite live complete.");
-                }
+                string rLang = Get(r, "audio_lang");
+                if (!string.IsNullOrEmpty(rLang) && !string.IsNullOrEmpty(l.AudioLanguage) && !rLang.Equals(l.AudioLanguage, StringComparison.OrdinalIgnoreCase))
+                    res.Infos.Add("Langue audio Settings.ini differente (toi=" + l.AudioLanguage + ", ami=" + rLang + ") — geree par les hooks SOUND/SPEECH WAIT.");
             }
 
-            string rLang = Get(r, "audio_lang");
-            if (!string.IsNullOrEmpty(rLang) && !string.IsNullOrEmpty(l.AudioLanguage) && !rLang.Equals(l.AudioLanguage, StringComparison.OrdinalIgnoreCase))
-                infos.Add("Langue audio Settings.ini differente (toi=" + l.AudioLanguage + ", ami=" + rLang + ") — geree par les hooks SOUND/SPEECH WAIT.");
+            return res;
         }
 
-        static void CompareHash(List<string> diffs, string key, string label, string localHash, Dictionary<string, string> r)
+        static void CompareHash(ParityResult res, string key, string label, string localHash, Dictionary<string, string> r)
         {
             string remoteHash;
             bool hasKey = r.TryGetValue(key, out remoteHash);
             if (string.IsNullOrEmpty(localHash))
             {
-                diffs.Add(label + " absent/illisible sur ton PC");
+                res.LocalBlockers.Add(label + " absent/illisible sur ton PC");
                 return;
             }
             if (!hasKey || string.IsNullOrEmpty(remoteHash))
             {
-                diffs.Add(label + " absent/illisible chez l'ami");
+                res.RemoteBlockers.Add(label + " absent/illisible chez l'ami");
                 return;
             }
             if (!localHash.Equals(remoteHash, StringComparison.OrdinalIgnoreCase))
-                diffs.Add(label + " different (toi=" + localHash + ", ami=" + remoteHash + ")");
+                res.CrossBlockers.Add(label + " different (toi=" + localHash + ", ami=" + remoteHash + ")");
         }
 
         static string Get(Dictionary<string, string> d, string k)
@@ -2029,8 +3914,8 @@ namespace SCCTFirstTry
 
             byte[] nv = new byte[6];
             if (!ReadExact(hProc, (uint)(Constants.NetVersionVa + delta), nv)) { error = "lecture signature NetVersion echouee"; return false; }
-            bool nvKnown = (nv[0] == 0x8B && nv[1] == 0x0D) || (nv[0] == 0xB9 && nv[5] == 0x90);
-            if (!nvKnown) { error = "signature NetVersion inattendue — ecriture refusee"; return false; }
+            bool nvStock = (nv[0] == 0x8B && nv[1] == 0x0D);
+            if (!nvStock) { error = "signature NetVersion non stock (EnhancedSCCT ?) — ecriture refusee"; return false; }
             return true;
         }
 
@@ -2107,9 +3992,9 @@ namespace SCCTFirstTry
         {
             error = "";
             var pre = ReadLiveStats(pid, gameDir);
-            if (pre.LiveEnhancedLoaded || pre.NetVerPatchedByEnhanced || (pre.NetVerReadOk && !pre.NetVerOk))
+            if (pre.LiveEnhancedLoaded || pre.NetVerPatchedByEnhanced || !pre.NetVerReadOk || !pre.NetVerOk)
             {
-                error = "EnhancedSCCT/NetVersion modifie detecte en memoire — patch 60 Hz refuse.";
+                error = "EnhancedSCCT/NetVersion non stock ou illisible en memoire — patch 60 Hz refuse.";
                 return false;
             }
 
@@ -2157,9 +4042,9 @@ namespace SCCTFirstTry
         {
             error = "";
             var pre = ReadLiveStats(pid, gameDir);
-            if (pre.LiveEnhancedLoaded || pre.NetVerPatchedByEnhanced || (pre.NetVerReadOk && !pre.NetVerOk))
+            if (pre.LiveEnhancedLoaded || pre.NetVerPatchedByEnhanced || !pre.NetVerReadOk || !pre.NetVerOk)
             {
-                error = "EnhancedSCCT/NetVersion modifie detecte en memoire — restauration 35 Hz refusee.";
+                error = "EnhancedSCCT/NetVersion non stock ou illisible en memoire — restauration 35 Hz refusee.";
                 return false;
             }
 
@@ -2276,7 +4161,8 @@ namespace SCCTFirstTry
                 bool okSpeech = ReadExact(hProc, (uint)(Constants.SpeechWaitVa + d), b1);
                 if (okSpeech) s.SpeechWaitHooked = (b1[0] == 0xE9);
 
-                if (ReadExact(hProc, (uint)(Constants.OnlineCaveEnabledVa + d), b1)) s.CaveEnabled = (b1[0] == 1);
+                bool okCave = ReadExact(hProc, (uint)(Constants.OnlineCaveEnabledVa + d), b1);
+                if (okCave) s.CaveEnabled = (b1[0] == 1);
 
                 bool okTick = ReadExact(hProc, (uint)(Constants.CoopSettersVa + Constants.CoopMaxTickRateOffset + d), b1);
                 if (okTick) s.TickHz = b1[0];
@@ -2285,13 +4171,14 @@ namespace SCCTFirstTry
                 bool okBind = ReadExact(hProc, (uint)(Constants.LocalBindIpVa + d), b4);
                 if (okBind) s.BindIp = new IPAddress(b4).ToString();
 
-                if (ReadExact(hProc, (uint)(Constants.OnlineCaveIpVa + d), b4)) s.CaveIp = new IPAddress(b4).ToString();
+                bool okCaveIp = ReadExact(hProc, (uint)(Constants.OnlineCaveIpVa + d), b4);
+                if (okCaveIp) s.CaveIp = new IPAddress(b4).ToString();
                 if (ReadExact(hProc, (uint)(Constants.LanPeerVa + d), b4)) s.LanPeerIp = new IPAddress(b4).ToString();
 
                 byte[] pd = BuildPeriodDelta(Constants.GetNetDeltaOrig);
                 byte[] dl = new byte[pd.Length];
-                if (ReadExact(hProc, (uint)(Constants.GetNetDeltaTimeVa + d), dl))
-                    s.DeltaPatched = dl.SequenceEqual(pd);
+                bool okDelta = ReadExact(hProc, (uint)(Constants.GetNetDeltaTimeVa + d), dl);
+                if (okDelta) s.DeltaPatched = dl.SequenceEqual(pd);
 
                 // NetVersion check (0x1096426D)
                 byte[] nv = new byte[6];
@@ -2338,7 +4225,7 @@ namespace SCCTFirstTry
                     s.MaxRate84 = ReadU32(hProc, s.SyncEnginePtr + 0x84);
                 }
 
-                s.Valid = okTrace && okSound && okSpeech && okBind && okTick && s.NetVerReadOk;
+                s.Valid = okTrace && okSound && okSpeech && okBind && okTick && okCave && okCaveIp && okDelta && s.NetVerReadOk;
                 if (!s.Valid) s.Error = "Lectures obligatoires incompletes.";
             }
             catch (Exception ex) { s.Error = ex.Message; }
@@ -2407,13 +4294,17 @@ namespace SCCTFirstTry
         TextBox txtFriendIp;
         TextBox txtFriendCode;
         ComboBox cmbAdapter;
+        RadioButton rbRoleHost;
+        RadioButton rbRoleClient;
         CheckBox chkInjectUnicast;
         CheckBox chkTick60;
+        CheckBox chkForceLaunch;
         CheckBox chkLiveLog;
         Button btnBrowse;
         Button btnPrepare;
         Button btnStartSteam;
         Button btnInstallWsf;
+        Button btnCopyReport;
         Button btnRestore;
         Button btnTestPeer;
         Button btnLaunchOrAttach;
@@ -2422,20 +4313,46 @@ namespace SCCTFirstTry
         ListView lvChecks;
         RichTextBox rtbLog;
         Label lblStatus;
+        Label lblReadyBanner;
+        Label lblRadminBadge;
+        Label lblPortsBadge;
+        Label lblRoleGuide;
+        Label lblLiveTelemetry;
 
         readonly object snapLock = new object();
+        readonly object peerLock = new object();
+        readonly object probeLock = new object();
         readonly object enhancerLock = new object();
         readonly object logFileLock = new object();
+        readonly object logRingLock = new object();
+        readonly List<string> recentLogs = new List<string>();
+        readonly HashSet<string> detectedDesyncDumps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         CancellationTokenSource cts = new CancellationTokenSource();
 
         ClientConfig config = new ClientConfig();
         LocalSnapshot currentSnap = new LocalSnapshot();
-        UdpClient parityServer;
+        ParityAndProbeNode parityNode;
+        PortProbeReport lastProbeReport;
+        Dictionary<string, string> lastPeerSnap;
+        DateTime lastPeerSeenUtc = DateTime.MinValue;
+        long lastPeerRttMs = -1;
+        string lastPeerIpStr = "";
+        int consecutivePeerFails = 0;
+        bool hadPeerContact = false;
+        volatile bool radminAlertActive = false;
+        volatile bool launchingOrAttaching = false;
+
         volatile bool serverRunning = true;
         bool initializing = true;
         int busyFlag = 0;
         volatile bool tick60Desired = false;
         volatile bool liveLogActive = true;
+        volatile string selectedAdapterIp = "";
+        volatile string selectedAdapterName = "";
+        volatile string currentFriendIp = "";
+        volatile bool currentInjectUnicast = true;
+        volatile string currentRole = Constants.RoleHost;
         Process runningEnhancerProc;
 
         readonly Color BgDark = Color.FromArgb(18, 22, 24);
@@ -2448,9 +4365,9 @@ namespace SCCTFirstTry
 
         public MainForm()
         {
-            Text = "SCCT Chaos Theory — Co-op First Try v" + Constants.ClientVersion + " (Clean)";
-            Size = new Size(940, 835);
-            MinimumSize = new Size(920, 810);
+            Text = "SCCT Chaos Theory — Co-op First Try v" + Constants.ClientVersion + " (Radmin VPN)";
+            Size = new Size(1000, 900);
+            MinimumSize = new Size(960, 860);
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = BgDark;
             ForeColor = TextLight;
@@ -2467,16 +4384,23 @@ namespace SCCTFirstTry
                         ? config.GameDir : GameChecker.AutoDetectGameDir();
                     txtGameDir.Text = detected;
                     txtFriendIp.Text = config.FriendIp;
+                    currentFriendIp = (config.FriendIp ?? "").Trim();
                     chkInjectUnicast.Checked = config.InjectUnicast;
+                    currentInjectUnicast = config.InjectUnicast;
                     chkTick60.Checked = config.Tick60;
                     tick60Desired = config.Tick60;
+                    currentRole = Constants.NormalizeRole(config.Role);
+                    if (currentRole == Constants.RoleClient) rbRoleClient.Checked = true;
+                    else rbRoleHost.Checked = true;
 
-                    RefreshAdapters(config.AdapterIp);
+                    RefreshAdapters(config.AdapterIp, true);
                     ResetLiveLogFile(detected);
                     StartParityListener();
+                    StartContinuousParitySync();
                     StartLiveStatsMonitor();
+                    UpdateRoleGuideAndBanner();
 
-                    Log("SCCT Co-op First Try v" + Constants.ClientVersion + " (Clean) pret.");
+                    Log("SCCT Co-op First Try v" + Constants.ClientVersion + " (Radmin VPN 2/2) pret.");
                     if (!string.IsNullOrEmpty(detected)) Log("Jeu detecte : " + detected);
                     else Log("Dossier du jeu introuvable : clique sur Parcourir.");
                 }
@@ -2490,7 +4414,7 @@ namespace SCCTFirstTry
                 serverRunning = false;
                 liveLogActive = false;
                 try { cts.Cancel(); } catch { }
-                try { if (parityServer != null) parityServer.Close(); } catch { }
+                try { if (parityNode != null) parityNode.Dispose(); } catch { }
                 bool gameAlive = GameChecker.IsProcessRunning("splintercell3");
                 DetachEnhancerProcess(!gameAlive);
             };
@@ -2504,6 +4428,58 @@ namespace SCCTFirstTry
         void SetSnap(LocalSnapshot s)
         {
             lock (snapLock) currentSnap = s;
+        }
+
+        PortProbeReport GetProbeReport()
+        {
+            lock (probeLock)
+            {
+                if (lastProbeReport != null && lastProbeReport.Tested && !GameChecker.IsProcessRunning("splintercell3"))
+                {
+                    if ((DateTime.UtcNow - lastProbeReport.TimestampUtc).TotalMinutes > 15.0)
+                        lastProbeReport = null;
+                }
+                return lastProbeReport;
+            }
+        }
+
+        void SetProbeReport(PortProbeReport report)
+        {
+            lock (probeLock) lastProbeReport = report;
+        }
+
+        void InvalidatePortProbe(string reason)
+        {
+            bool had = false;
+            lock (probeLock)
+            {
+                if (lastProbeReport != null && lastProbeReport.Tested)
+                {
+                    had = true;
+                    lastProbeReport = null;
+                }
+            }
+            if (had)
+            {
+                Log("[INFO] Resultat sondes ports invalide (" + reason + ") : relance '2. Tester parite & ports'.");
+                SafeUi(() =>
+                {
+                    if (lblPortsBadge != null && !lblPortsBadge.IsDisposed)
+                    {
+                        lblPortsBadge.Text = "Ports UDP : non testes";
+                        lblPortsBadge.ForeColor = TextMuted;
+                    }
+                });
+            }
+        }
+
+        LocalSnapshot BuildContextualSnap(bool refreshLive)
+        {
+            var probe = GetProbeReport();
+            var baseSnap = GetSnap();
+            if (refreshLive)
+                return baseSnap.CloneWithFreshLive(tick60Desired, selectedAdapterIp, selectedAdapterName, currentFriendIp, currentInjectUnicast, currentRole, probe, true);
+            return baseSnap.WithRuntimeContext(selectedAdapterIp, selectedAdapterName, currentFriendIp, currentInjectUnicast, tick60Desired, currentRole, probe);
         }
 
         bool TryBeginBusy()
@@ -2536,24 +4512,33 @@ namespace SCCTFirstTry
 
         void BuildUi()
         {
-            var header = new Panel { Dock = DockStyle.Top, Height = 58, BackColor = PanelDark, Padding = new Padding(16, 10, 16, 8) };
+            var header = new Panel { Dock = DockStyle.Top, Height = 86, BackColor = PanelDark, Padding = new Padding(16, 8, 16, 8) };
             var lblTitle = new Label
             {
-                Text = "SPLINTER CELL: CHAOS THEORY — CO-OP FIRST TRY v" + Constants.ClientVersion + " (CLEAN)",
-                Font = new Font("Segoe UI", 12.5f, FontStyle.Bold),
+                Text = "SPLINTER CELL: CHAOS THEORY — CO-OP FIRST TRY v" + Constants.ClientVersion + " (RADMIN VPN)",
+                Font = new Font("Segoe UI", 12.2f, FontStyle.Bold),
                 ForeColor = AccentGreen,
                 AutoSize = true,
-                Location = new Point(16, 8)
+                Location = new Point(16, 7)
+            };
+            lblReadyBanner = new Label
+            {
+                Text = "Joueur 1 (Toi) : EN COURS  |  Joueur 2 (Ami) : EN ATTENTE  |  VERIFICATION...",
+                Font = new Font("Segoe UI", 9.6f, FontStyle.Bold),
+                ForeColor = WarnAmber,
+                AutoSize = true,
+                Location = new Point(17, 33)
             };
             lblStatus = new Label
             {
                 Text = "Initialisation...",
-                Font = new Font("Segoe UI", 9f),
+                Font = new Font("Segoe UI", 8.9f),
                 ForeColor = TextMuted,
                 AutoSize = true,
-                Location = new Point(17, 34)
+                Location = new Point(17, 58)
             };
             header.Controls.Add(lblTitle);
+            header.Controls.Add(lblReadyBanner);
             header.Controls.Add(lblStatus);
 
             var body = new Panel { Dock = DockStyle.Fill };
@@ -2561,8 +4546,8 @@ namespace SCCTFirstTry
             Controls.Add(header);
 
             var lblDir = new Label { Text = "Dossier du jeu :", Location = new Point(14, 14), AutoSize = true, ForeColor = TextMuted };
-            txtGameDir = new TextBox { Location = new Point(120, 11), Width = 680, BackColor = PanelDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
-            btnBrowse = MakeButton("Parcourir...", 810, 10, 100, 25, Color.FromArgb(45, 55, 60));
+            txtGameDir = new TextBox { Location = new Point(120, 11), Width = 740, BackColor = PanelDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            btnBrowse = MakeButton("Parcourir...", 870, 10, 100, 25, Color.FromArgb(45, 55, 60));
             btnBrowse.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             btnBrowse.Click += async (s, e) =>
             {
@@ -2580,9 +4565,9 @@ namespace SCCTFirstTry
 
             lvChecks = new ListView
             {
-                Location = new Point(14, 44),
-                Width = 896,
-                Height = 252,
+                Location = new Point(14, 42),
+                Width = 956,
+                Height = 250,
                 View = View.Details,
                 FullRowSelect = true,
                 GridLines = true,
@@ -2592,83 +4577,171 @@ namespace SCCTFirstTry
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
             lvChecks.Columns.Add("Verification locale (etat propre coop)", 265);
-            lvChecks.Columns.Add("Statut", 105);
-            lvChecks.Columns.Add("Detail", 502);
+            lvChecks.Columns.Add("Statut", 115);
+            lvChecks.Columns.Add("Detail", 552);
             lvChecks.UseCompatibleStateImageBehavior = false;
             body.Controls.Add(lvChecks);
 
-            btnPrepare = MakeButton("1. Preparer / Reparer (Clean)", 14, 306, 230, 36, AccentGreen, Color.FromArgb(12, 20, 14));
-            btnPrepare.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            btnPrepare = MakeButton("1. Preparer / Reparer (Clean + INI)", 14, 300, 248, 34, AccentGreen, Color.FromArgb(12, 20, 14));
+            btnPrepare.Font = new Font("Segoe UI", 9.3f, FontStyle.Bold);
             btnPrepare.Click += async (s, e) => await RunLocalCheckAsync(true);
 
-            btnStartSteam = MakeButton("Ouvrir Steam", 252, 306, 115, 36, Color.FromArgb(45, 70, 95));
+            btnStartSteam = MakeButton("Ouvrir Steam", 270, 300, 112, 34, Color.FromArgb(45, 70, 95));
             btnStartSteam.Click += (s, e) =>
             {
                 try { Process.Start("steam://open/main"); Log("Ouverture de Steam (ne clique PAS Jouer dans Steam : utilise le bouton 3 ici)."); }
                 catch (Exception ex) { Log("Erreur Steam : " + ex.Message); }
             };
 
-            btnInstallWsf = MakeButton("Fix Focus (Borderless)", 375, 306, 185, 36, Color.FromArgb(55, 80, 95));
+            btnInstallWsf = MakeButton("Fix Focus (Borderless) [Rec.]", 390, 300, 204, 34, Color.FromArgb(55, 80, 95));
             btnInstallWsf.Click += async (s, e) => await InstallWsfAsync();
 
-            var lblCleanNote = new Label
-            {
-                Text = "Optionnel (des 2 cotes)",
-                Location = new Point(568, 316),
-                AutoSize = true,
-                ForeColor = TextMuted,
-                Font = new Font("Segoe UI", 8.2f)
-            };
+            btnCopyReport = MakeButton("Copier rapport (2 joueurs)", 602, 300, 204, 34, Color.FromArgb(65, 72, 96));
+            btnCopyReport.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            btnCopyReport.Click += (s, e) => CopyDiagnosticReport();
 
-            btnRestore = MakeButton("Restaurer backups", 760, 306, 150, 36, Color.FromArgb(85, 50, 50));
+            btnRestore = MakeButton("Restaurer backups", 814, 300, 156, 34, Color.FromArgb(85, 50, 50));
             btnRestore.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             btnRestore.Click += async (s, e) => await RestoreAsync();
 
-            body.Controls.AddRange(new Control[] { btnPrepare, btnStartSteam, btnInstallWsf, lblCleanNote, btnRestore });
+            body.Controls.AddRange(new Control[] { btnPrepare, btnStartSteam, btnInstallWsf, btnCopyReport, btnRestore });
 
             var grpNet = new GroupBox
             {
-                Text = " Reseau && Lancement Coop (Radmin / WireGuard / LAN — UDP 9106 / 9100 / 9103 / 9104) ",
-                Location = new Point(14, 352),
-                Width = 896,
-                Height = 176,
+                Text = " Reseau Radmin VPN && Lancement Coop (UDP 9106 / 9100 / 9103 / 9104) ",
+                Location = new Point(14, 342),
+                Width = 956,
+                Height = 236,
                 ForeColor = AccentGreen,
                 Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
             body.Controls.Add(grpNet);
 
             var lblAd = new Label { Text = "Carte reseau (bind) :", Location = new Point(14, 28), AutoSize = true, ForeColor = TextLight };
-            cmbAdapter = new ComboBox { Location = new Point(148, 24), Width = 460, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = PanelDark, ForeColor = TextLight };
-            cmbAdapter.SelectedIndexChanged += (s, e) => SaveConfigFromUi();
-            var btnRefreshNet = MakeButton("Actualiser", 618, 23, 95, 26, Color.FromArgb(45, 55, 60));
-            btnRefreshNet.Click += (s, e) => RefreshAdapters("");
+            cmbAdapter = new ComboBox { Location = new Point(148, 24), Width = 445, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = PanelDark, ForeColor = TextLight };
+            cmbAdapter.SelectedIndexChanged += (s, e) =>
+            {
+                var sel = cmbAdapter.SelectedItem as AdapterChoice;
+                string newIp = sel != null ? sel.Ip : "";
+                string newName = sel != null ? sel.Name : "";
+                bool changed = !string.Equals(newIp, selectedAdapterIp, StringComparison.Ordinal);
+                selectedAdapterIp = newIp;
+                selectedAdapterName = newName;
+                if (changed && !initializing) InvalidatePortProbe("carte reseau modifiee");
+                SaveConfigFromUi();
+                UpdateRadminBadge();
+                UpdateRoleGuideAndBanner();
+            };
+            var btnRefreshNet = MakeButton("Actualiser", 601, 23, 88, 26, Color.FromArgb(45, 55, 60));
+            btnRefreshNet.Click += (s, e) =>
+            {
+                RefreshAdapters("", true);
+                UpdateRadminBadge();
+                UpdateRoleGuideAndBanner();
+            };
+            lblRadminBadge = new Label
+            {
+                Text = "Radmin : verification...",
+                Location = new Point(698, 28),
+                Width = 246,
+                AutoEllipsis = true,
+                ForeColor = TextMuted,
+                Font = new Font("Segoe UI", 8.6f, FontStyle.Bold),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
 
-            var lblFriend = new Label { Text = "IP VPN/LAN ami :", Location = new Point(14, 62), AutoSize = true, ForeColor = TextLight };
-            txtFriendIp = new TextBox { Location = new Point(148, 59), Width = 165, BackColor = PanelDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle };
+            var lblFriend = new Label { Text = "IP Radmin ami :", Location = new Point(14, 62), AutoSize = true, ForeColor = TextLight };
+            txtFriendIp = new TextBox { Location = new Point(148, 59), Width = 158, BackColor = PanelDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle };
+            txtFriendIp.TextChanged += (s, e) =>
+            {
+                string val = txtFriendIp.Text.Trim();
+                if (!string.Equals(val, currentFriendIp, StringComparison.Ordinal))
+                {
+                    currentFriendIp = val;
+                    if (!initializing)
+                    {
+                        InvalidatePortProbe("IP ami modifiee");
+                        lock (peerLock)
+                        {
+                            hadPeerContact = false;
+                            consecutivePeerFails = 0;
+                        }
+                    }
+                    UpdateRoleGuideAndBanner();
+                }
+            };
             txtFriendIp.Leave += (s, e) => SaveConfigFromUi();
 
-            btnTestPeer = MakeButton("2. Tester parite (ami)", 322, 57, 195, 28, Color.FromArgb(45, 95, 80));
+            btnTestPeer = MakeButton("2. Tester parite && ports", 314, 57, 205, 28, Color.FromArgb(45, 95, 80));
             btnTestPeer.Click += async (s, e) => await TestPeerAsync();
 
-            btnLaunchOrAttach = MakeButton("3. LANCER / ATTACHER LE COOP", 538, 56, 344, 46, AccentGreen, Color.FromArgb(12, 20, 14));
+            btnLaunchOrAttach = MakeButton("3. LANCER / ATTACHER LE COOP", 542, 56, 398, 46, AccentGreen, Color.FromArgb(12, 20, 14));
             btnLaunchOrAttach.Font = new Font("Segoe UI", 10.5f, FontStyle.Bold);
             btnLaunchOrAttach.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             btnLaunchOrAttach.Click += async (s, e) => await LaunchOrAttachAsync();
 
+            var lblRole = new Label { Text = "Role :", Location = new Point(14, 94), AutoSize = true, ForeColor = TextLight };
+            rbRoleHost = new RadioButton { Text = "Hote (Cree)", Location = new Point(70, 92), AutoSize = true, Checked = true, ForeColor = TextLight };
+            rbRoleClient = new RadioButton { Text = "Client (Rejoint)", Location = new Point(178, 92), AutoSize = true, ForeColor = TextLight };
+            EventHandler roleChanged = (s, e) =>
+            {
+                currentRole = rbRoleClient.Checked ? Constants.RoleClient : Constants.RoleHost;
+                SaveConfigFromUi();
+                UpdateRoleGuideAndBanner();
+            };
+            rbRoleHost.CheckedChanged += roleChanged;
+            rbRoleClient.CheckedChanged += roleChanged;
+
+            lblPortsBadge = new Label
+            {
+                Text = "Ports UDP : non testes",
+                Location = new Point(314, 94),
+                Width = 220,
+                AutoEllipsis = true,
+                ForeColor = TextMuted,
+                Font = new Font("Segoe UI", 8.5f, FontStyle.Bold)
+            };
+
+            lblRoleGuide = new Label
+            {
+                Text = "Hote : Coop -> Enhanced Coop -> Creer une partie",
+                Location = new Point(14, 118),
+                Width = 926,
+                Height = 20,
+                ForeColor = AccentGreen,
+                Font = new Font("Segoe UI", 8.9f, FontStyle.Bold),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+
             chkInjectUnicast = new CheckBox
             {
-                Text = "Forcer decouverte unicast vers IP ami (recommande sur VPN)",
-                Location = new Point(14, 93),
+                Text = "Forcer decouverte unicast vers IP ami (recommande ON sur Radmin VPN)",
+                Location = new Point(14, 141),
                 AutoSize = true,
                 Checked = true,
                 ForeColor = TextLight
             };
-            chkInjectUnicast.CheckedChanged += (s, e) => SaveConfigFromUi();
+            chkInjectUnicast.CheckedChanged += (s, e) =>
+            {
+                currentInjectUnicast = chkInjectUnicast.Checked;
+                SaveConfigFromUi();
+                UpdateRoleGuideAndBanner();
+            };
+
+            chkForceLaunch = new CheckBox
+            {
+                Text = "Forcer lancement sans parite 2/2 (debug)",
+                Location = new Point(542, 141),
+                AutoSize = true,
+                Checked = false,
+                ForeColor = WarnAmber,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            };
 
             chkTick60 = new CheckBox
             {
                 Text = "Optionnel : debrider Coop 60 Hz (OFF = 35 Hz vanilla stable ; les 2 joueurs doivent matcher)",
-                Location = new Point(14, 117),
+                Location = new Point(14, 165),
                 AutoSize = true,
                 Checked = false,
                 ForeColor = WarnAmber
@@ -2678,42 +4751,60 @@ namespace SCCTFirstTry
                 tick60Desired = chkTick60.Checked;
                 SetSnap(GetSnap().WithTick60Desired(tick60Desired));
                 SaveConfigFromUi();
+                UpdateRoleGuideAndBanner();
             };
 
-            var lblFallback = new Label { Text = "Secours Code ami :", Location = new Point(14, 146), AutoSize = true, ForeColor = TextMuted };
-            btnHostCode = MakeButton("Host (Code)", 148, 142, 110, 25, Color.FromArgb(50, 62, 70));
+            var lblFallback = new Label { Text = "Secours Code ami :", Location = new Point(14, 196), AutoSize = true, ForeColor = TextMuted };
+            btnHostCode = MakeButton("Host (Code)", 148, 192, 108, 25, Color.FromArgb(50, 62, 70));
             btnHostCode.Click += async (s, e) => await LaunchOnlineModeAsync(true);
-            txtFriendCode = new TextBox { Location = new Point(268, 144), Width = 85, CharacterCasing = CharacterCasing.Upper, MaxLength = 5, BackColor = PanelDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle };
-            btnJoinCode = MakeButton("Join Code", 362, 142, 95, 25, Color.FromArgb(50, 62, 70));
+            txtFriendCode = new TextBox { Location = new Point(264, 194), Width = 80, CharacterCasing = CharacterCasing.Upper, MaxLength = 5, BackColor = PanelDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle };
+            btnJoinCode = MakeButton("Join Code", 352, 192, 92, 25, Color.FromArgb(50, 62, 70));
             btnJoinCode.Click += async (s, e) => await LaunchOnlineModeAsync(false);
 
             chkLiveLog = new CheckBox
             {
                 Text = "Log stats live (System\\scct_live_stats.log)",
-                Location = new Point(538, 145),
+                Location = new Point(542, 195),
                 AutoSize = true,
                 Checked = true,
-                ForeColor = TextMuted
+                ForeColor = TextMuted,
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
             };
             chkLiveLog.CheckedChanged += (s, e) => { liveLogActive = chkLiveLog.Checked; };
 
             grpNet.Controls.AddRange(new Control[] {
-                lblAd, cmbAdapter, btnRefreshNet,
+                lblAd, cmbAdapter, btnRefreshNet, lblRadminBadge,
                 lblFriend, txtFriendIp, btnTestPeer, btnLaunchOrAttach,
-                chkInjectUnicast, chkTick60,
+                lblRole, rbRoleHost, rbRoleClient, lblPortsBadge,
+                lblRoleGuide,
+                chkInjectUnicast, chkForceLaunch, chkTick60,
                 lblFallback, btnHostCode, txtFriendCode, btnJoinCode, chkLiveLog
             });
 
+            lblLiveTelemetry = new Label
+            {
+                Text = "Live : jeu ferme | Radmin RTT : -",
+                Location = new Point(14, 584),
+                Width = 956,
+                Height = 20,
+                ForeColor = TextMuted,
+                BackColor = PanelDark,
+                Font = new Font("Consolas", 8.6f),
+                Padding = new Padding(6, 2, 0, 0),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            body.Controls.Add(lblLiveTelemetry);
+
             rtbLog = new RichTextBox
             {
-                Location = new Point(14, 538),
-                Width = 896,
-                Height = 182,
+                Location = new Point(14, 609),
+                Width = 956,
+                Height = 160,
                 ReadOnly = true,
                 BackColor = Color.FromArgb(12, 15, 17),
                 ForeColor = Color.FromArgb(190, 215, 200),
                 BorderStyle = BorderStyle.FixedSingle,
-                Font = new Font("Consolas", 8.8f),
+                Font = new Font("Consolas", 8.7f),
                 Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
             };
             body.Controls.Add(rtbLog);
@@ -2737,6 +4828,7 @@ namespace SCCTFirstTry
                 config.FriendIp = txtFriendIp.Text.Trim();
                 config.InjectUnicast = chkInjectUnicast.Checked;
                 config.Tick60 = chkTick60.Checked;
+                config.Role = rbRoleClient.Checked ? Constants.RoleClient : Constants.RoleHost;
                 config.Save();
             }
             catch { }
@@ -2753,10 +4845,16 @@ namespace SCCTFirstTry
 
         void Log(string msg)
         {
+            string line = "[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg;
+            lock (logRingLock)
+            {
+                recentLogs.Add(line);
+                if (recentLogs.Count > 60) recentLogs.RemoveAt(0);
+            }
             SafeUi(() =>
             {
                 if (rtbLog == null || rtbLog.IsDisposed) return;
-                rtbLog.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + msg + Environment.NewLine);
+                rtbLog.AppendText(line + Environment.NewLine);
                 rtbLog.SelectionStart = rtbLog.TextLength;
                 rtbLog.ScrollToCaret();
             });
@@ -2785,23 +4883,170 @@ namespace SCCTFirstTry
             });
         }
 
-        void RefreshAdapters(string preferredIp)
+        void RefreshAdapters(string preferredIp, bool forceRadmin)
         {
             var prev = cmbAdapter.SelectedItem as AdapterChoice;
             string wantIp = !string.IsNullOrEmpty(preferredIp) ? preferredIp : (prev != null ? prev.Ip : "");
             var adapters = GameChecker.ListNetworkAdapters();
             cmbAdapter.Items.Clear();
-            int selIdx = 0;
+
+            int radminIdx = -1;
+            int prefIdx = -1;
             for (int i = 0; i < adapters.Count; i++)
             {
                 cmbAdapter.Items.Add(adapters[i]);
-                if (!string.IsNullOrEmpty(wantIp) && adapters[i].Ip == wantIp) selIdx = i;
+                if (radminIdx < 0 && adapters[i].IsRadmin && RadminHelper.IsRadminIp(adapters[i].Ip)) radminIdx = i;
+                if (prefIdx < 0 && !string.IsNullOrEmpty(wantIp) && adapters[i].Ip == wantIp) prefIdx = i;
             }
+
+            int selIdx = 0;
+            if (forceRadmin && radminIdx >= 0)
+            {
+                selIdx = radminIdx;
+                if (prefIdx >= 0 && prefIdx != radminIdx && !RadminHelper.IsRadminIp(wantIp))
+                    Log("[RADMIN] Bascule automatique depuis " + wantIp + " vers Radmin VPN " + adapters[radminIdx].Ip + ".");
+            }
+            else if (prefIdx >= 0) selIdx = prefIdx;
+            else if (radminIdx >= 0) selIdx = radminIdx;
+
             if (cmbAdapter.Items.Count > 0)
             {
                 cmbAdapter.SelectedIndex = selIdx;
+                selectedAdapterIp = adapters[selIdx].Ip;
+                selectedAdapterName = adapters[selIdx].Name;
                 Log("Carte reseau : " + adapters[selIdx].ToString());
             }
+            else
+            {
+                selectedAdapterIp = "";
+                selectedAdapterName = "";
+            }
+            UpdateRadminBadge();
+        }
+
+        void UpdateRadminBadge()
+        {
+            var rad = RadminHelper.InspectCurrentHost(selectedAdapterIp);
+            SafeUi(() =>
+            {
+                if (lblRadminBadge == null || lblRadminBadge.IsDisposed) return;
+                if (rad.Ok)
+                {
+                    lblRadminBadge.Text = "Radmin OK (" + rad.ServiceState + ")";
+                    lblRadminBadge.ForeColor = AccentGreen;
+                }
+                else
+                {
+                    lblRadminBadge.Text = "Radmin KO (" + rad.ServiceState + ")";
+                    lblRadminBadge.ForeColor = BadRed;
+                }
+            });
+        }
+
+        void UpdatePortsBadge(PortProbeReport report)
+        {
+            SafeUi(() =>
+            {
+                if (lblPortsBadge == null || lblPortsBadge.IsDisposed) return;
+                if (report == null || !report.Tested)
+                {
+                    lblPortsBadge.Text = "Ports UDP : non testes";
+                    lblPortsBadge.ForeColor = TextMuted;
+                }
+                else if (report.AllOk)
+                {
+                    lblPortsBadge.Text = "Ports 4/4 OK (" + report.Summary + ")";
+                    lblPortsBadge.ForeColor = AccentGreen;
+                }
+                else
+                {
+                    lblPortsBadge.Text = "Ports KO : " + report.Summary;
+                    lblPortsBadge.ForeColor = BadRed;
+                }
+            });
+        }
+
+        void UpdateRoleGuideAndBanner()
+        {
+            Dictionary<string, string> peer;
+            DateTime seen;
+            long rtt;
+            lock (peerLock)
+            {
+                peer = lastPeerSnap != null ? new Dictionary<string, string>(lastPeerSnap, StringComparer.OrdinalIgnoreCase) : null;
+                seen = lastPeerSeenUtc;
+                rtt = lastPeerRttMs;
+            }
+            bool peerFresh = (peer != null && (DateTime.UtcNow - seen).TotalSeconds <= 15.0);
+            var local = BuildContextualSnap(false);
+            var eval = ParityEvaluator.EvaluateDetailed(local, peerFresh ? peer : null);
+
+            string role = Constants.NormalizeRole(currentRole);
+            string guide;
+            Color guideCol = AccentGreen;
+            if (role == Constants.RoleHost)
+            {
+                guide = "HOTE : une fois pret live (hooks 3/3), va dans Coop -> Enhanced Coop -> Creer.";
+                if (peerFresh && Get(peer, "role") == Constants.RoleHost)
+                {
+                    guide = "CONFLIT ROLE : l'ami est aussi HOTE ! Passe l'un des deux en Client.";
+                    guideCol = BadRed;
+                }
+            }
+            else
+            {
+                bool hostReadyLive = peerFresh
+                    && Get(peer, "role") == Constants.RoleHost
+                    && Get(peer, "game_running") == "1"
+                    && Get(peer, "live_hook") == "1";
+                if (hostReadyLive)
+                {
+                    guide = "CLIENT : Hote pret live ! Coop -> Enhanced Coop -> Rejoindre.";
+                    guideCol = AccentGreen;
+                }
+                else
+                {
+                    guide = "CLIENT : attendre que l'Hote soit pret live (hooks 3/3), puis Coop -> Enhanced Coop -> Rejoindre.";
+                    guideCol = WarnAmber;
+                }
+            }
+
+            SafeUi(() =>
+            {
+                if (lblReadyBanner != null && !lblReadyBanner.IsDisposed)
+                {
+                    string rttTag = (peerFresh && rtt >= 0) ? ("  (" + rtt + " ms)") : "";
+                    lblReadyBanner.Text = eval.BannerText + rttTag;
+                    if (eval.Parity2Of2Ready) lblReadyBanner.ForeColor = AccentGreen;
+                    else if (!eval.PeerConnected) lblReadyBanner.ForeColor = WarnAmber;
+                    else lblReadyBanner.ForeColor = BadRed;
+                }
+                if (lblRoleGuide != null && !lblRoleGuide.IsDisposed)
+                {
+                    lblRoleGuide.Text = guide;
+                    lblRoleGuide.ForeColor = guideCol;
+                }
+            });
+        }
+
+        void UpdatePeerCache(IPAddress srcIp, Dictionary<string, string> peerMap, long rttMs)
+        {
+            if (peerMap == null || peerMap.Count == 0) return;
+            lock (peerLock)
+            {
+                lastPeerSnap = peerMap;
+                lastPeerSeenUtc = DateTime.UtcNow;
+                if (rttMs >= 0) lastPeerRttMs = rttMs;
+                lastPeerIpStr = srcIp != null ? srcIp.ToString() : "";
+                consecutivePeerFails = 0;
+                hadPeerContact = true;
+            }
+            if (radminAlertActive)
+            {
+                radminAlertActive = false;
+                Log("[RADMIN] Contact UDP 9106 retabli avec " + (srcIp != null ? srcIp.ToString() : "ami") + ".");
+            }
+            UpdateRoleGuideAndBanner();
         }
 
         void ResetLiveLogFile(string gameDir)
@@ -2833,49 +5078,117 @@ namespace SCCTFirstTry
             catch { }
         }
 
+        bool IsGameOrEnhancerActiveNow()
+        {
+            return GameChecker.IsProcessRunning("splintercell3") || IsAnyEnhancerRunning();
+        }
+
         void StartParityListener()
         {
-            try
-            {
-                parityServer = new UdpClient(Constants.ParityPort);
-                Task.Run(() =>
+            parityNode = new ParityAndProbeNode(
+                IPAddress.Any,
+                Constants.CoopUdpPorts,
+                () => BuildContextualSnap(true),
+                () => launchingOrAttaching || IsGameOrEnhancerActiveNow(),
+                (srcIp, peerMap) =>
                 {
-                    var ep = new IPEndPoint(IPAddress.Any, 0);
-                    var lastByIp = new Dictionary<string, DateTime>(StringComparer.Ordinal);
-                    DateTime lastGlobal = DateTime.MinValue;
-                    while (serverRunning && !cts.IsCancellationRequested)
+                    string wantFriend = RadminHelper.CanonicalIp(currentFriendIp);
+                    if (string.IsNullOrEmpty(wantFriend) || srcIp.ToString() == wantFriend)
+                        UpdatePeerCache(srcIp, peerMap, -1);
+                },
+                (nonce, srcIp, summary) =>
+                {
+                    string wantFriend = RadminHelper.CanonicalIp(currentFriendIp);
+                    if (string.IsNullOrEmpty(wantFriend) || srcIp.ToString() != wantFriend) return;
+                    var committed = new PortProbeReport
                     {
-                        try
-                        {
-                            byte[] buf = parityServer.Receive(ref ep);
-                            string req = Encoding.UTF8.GetString(buf);
-                            if (req.StartsWith("SCCT_PARITY_PING"))
-                            {
-                                DateTime now = DateTime.UtcNow;
-                                string srcKey = ep.Address.ToString();
-                                if ((now - lastGlobal).TotalMilliseconds < 150) continue;
-                                DateTime prevIp;
-                                if (lastByIp.TryGetValue(srcKey, out prevIp) && (now - prevIp).TotalMilliseconds < 500) continue;
-                                if (lastByIp.Count > 64) lastByIp.Clear();
-                                lastGlobal = now;
-                                lastByIp[srcKey] = now;
+                        Tested = true,
+                        AllOk = true,
+                        LocalIp = selectedAdapterIp,
+                        PeerIp = srcIp.ToString(),
+                        TimestampUtc = DateTime.UtcNow,
+                        Summary = summary,
+                        BlockedDetails = ""
+                    };
+                    SetProbeReport(committed);
+                    UpdatePortsBadge(committed);
+                    UpdateRoleGuideAndBanner();
+                    Log("[PORTS] Validation bidirectionnelle recue depuis " + srcIp + " : 4/4 OK (" + summary + ").");
+                },
+                Log,
+                () => RadminHelper.CanonicalIp(currentFriendIp));
 
-                                var fresh = GetSnap().CloneWithFreshLive(tick60Desired);
-                                string resp = "SCCT_PARITY_PONG\n" + fresh.Serialize();
-                                byte[] rb = Encoding.UTF8.GetBytes(resp);
-                                parityServer.Send(rb, rb.Length, ep);
-                                string tag = fresh.GameRunning
-                                    ? ("live hooks=" + fresh.LiveHooksCount + "/3, " + fresh.LiveTickHz + "Hz, enh=" + (fresh.LiveEnhancedLoaded ? "1" : "0"))
-                                    : "jeu ferme";
-                                Log("Parite repondue a " + ep.Address + " (" + tag + ")");
+            string err;
+            if (parityNode.Start(out err))
+                Log("Ecoute parite/sondes UDP " + Constants.ParityPort + " active (9100/9103/9104 ouverts uniquement pendant le test).");
+            else
+                Log("Avertissement UDP " + Constants.ParityPort + " : " + err);
+        }
+
+        void StartContinuousParitySync()
+        {
+            Task.Run(async () =>
+            {
+                while (serverRunning && !cts.IsCancellationRequested)
+                {
+                    if (cts.Token.WaitHandle.WaitOne(3000)) break;
+                    try
+                    {
+                        string fIpStr = (currentFriendIp ?? "").Trim();
+                        IPAddress fIp;
+                        if (string.IsNullOrEmpty(fIpStr) || !IPAddress.TryParse(fIpStr, out fIp))
+                        {
+                            UpdateRoleGuideAndBanner();
+                            continue;
+                        }
+                        if (parityNode == null) continue;
+
+                        IPAddress bindIp = null;
+                        if (!string.IsNullOrEmpty(selectedAdapterIp)) IPAddress.TryParse(selectedAdapterIp, out bindIp);
+                        if (bindIp != null && !RadminHelper.IsRadminIp(selectedAdapterIp) && GameChecker.IsProcessRunning("splintercell3"))
+                        {
+                            if (!radminAlertActive)
+                            {
+                                radminAlertActive = true;
+                                AppendLiveLog("[ALERTE RADMIN] Adaptateur actif non-Radmin (" + selectedAdapterIp + ") !");
+                                SetStatus("ALERTE RADMIN : adaptateur actif non-Radmin (" + selectedAdapterIp + ") !", BadRed);
                             }
                         }
-                        catch { if (!serverRunning) break; }
+
+                        var local = BuildContextualSnap(true);
+                        var res = await parityNode.SendParitySyncAsync(bindIp, fIp, local, 1800, cts.Token);
+                        if (res.Ok && res.RemoteMap != null)
+                        {
+                            UpdatePeerCache(fIp, res.RemoteMap, res.RttMs);
+                        }
+                        else
+                        {
+                            int failsNow = 0;
+                            bool hadContact;
+                            lock (peerLock)
+                            {
+                                hadContact = hadPeerContact;
+                                if (hadContact)
+                                {
+                                    consecutivePeerFails++;
+                                    failsNow = consecutivePeerFails;
+                                }
+                            }
+                            if (hadContact)
+                            {
+                                if (failsNow >= 3 && !radminAlertActive)
+                                {
+                                    radminAlertActive = true;
+                                    AppendLiveLog("[ALERTE RADMIN] Perte contact UDP 9106 avec " + fIpStr + " (" + failsNow + " echecs).");
+                                    SetStatus("ALERTE RADMIN : perte de connexion UDP avec " + fIpStr + " !", BadRed);
+                                }
+                                UpdateRoleGuideAndBanner();
+                            }
+                        }
                     }
-                });
-                Log("Ecoute parite UDP " + Constants.ParityPort + " active.");
-            }
-            catch (Exception ex) { Log("Avertissement UDP " + Constants.ParityPort + " : " + ex.Message); }
+                    catch { }
+                }
+            });
         }
 
         void StartLiveStatsMonitor()
@@ -2883,16 +5196,15 @@ namespace SCCTFirstTry
             Task.Run(() =>
             {
                 int lastPid = 0;
+                int lastHooks = -1;
                 uint lastFc = 0;
                 DateTime lastFcTime = DateTime.UtcNow;
                 string lastSig = "";
                 int tickCount = 0;
-                var seenDumps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 while (serverRunning && !cts.IsCancellationRequested)
                 {
                     if (cts.Token.WaitHandle.WaitOne(1000)) break;
-                    if (!liveLogActive) continue;
 
                     string gd = "";
                     try
@@ -2906,13 +5218,27 @@ namespace SCCTFirstTry
                             {
                                 foreach (var f in Directory.GetFiles(sysDir, "scct_desync_dump*.txt"))
                                 {
-                                    if (seenDumps.Add(f))
-                                        AppendLiveLog("[DESYNC DUMP DETECTE] " + f);
+                                    bool isNew;
+                                    lock (detectedDesyncDumps) { isNew = detectedDesyncDumps.Add(f); }
+                                    if (isNew)
+                                    {
+                                        AppendLiveLog("[DESYNC DUMP DETECTE] " + f + " — clique 'Copier rapport (2 joueurs)' !");
+                                        SetStatus("DESYNC DETECTEE (" + Path.GetFileName(f) + ") — clique 'Copier rapport (2 joueurs)' !", BadRed);
+                                    }
                                 }
                             }
                         }
                     }
                     catch { }
+
+                    long rttSnapshot;
+                    bool peerFresh;
+                    lock (peerLock)
+                    {
+                        rttSnapshot = lastPeerRttMs;
+                        peerFresh = (lastPeerSnap != null && (DateTime.UtcNow - lastPeerSeenUtc).TotalSeconds <= 15.0);
+                    }
+                    string rttTxt = (peerFresh && rttSnapshot >= 0) ? (rttSnapshot + " ms") : "-";
 
                     var procs = Process.GetProcessesByName("splintercell3");
                     if (procs.Length == 0)
@@ -2920,8 +5246,16 @@ namespace SCCTFirstTry
                         if (lastPid != 0)
                         {
                             AppendLiveLog("[LIVE] Jeu ferme (ancien PID=" + lastPid + ").");
-                            lastPid = 0; lastSig = ""; lastFc = 0;
+                            lastPid = 0; lastHooks = -1; lastSig = ""; lastFc = 0;
                         }
+                        SafeUi(() =>
+                        {
+                            if (lblLiveTelemetry != null && !lblLiveTelemetry.IsDisposed)
+                            {
+                                lblLiveTelemetry.Text = "Live : jeu ferme  |  Radmin RTT : " + rttTxt;
+                                lblLiveTelemetry.ForeColor = TextMuted;
+                            }
+                        });
                         continue;
                     }
                     int pid = procs[0].Id;
@@ -2938,15 +5272,143 @@ namespace SCCTFirstTry
                     lastFcTime = now;
                     lastPid = pid;
 
-                    string sig = st.StateSignature();
-                    tickCount++;
-                    if (sig != lastSig || (st.SyncEnginePtr != 0 && (tickCount % 3 == 0)) || (tickCount % 15 == 0))
+                    // Alertes live critiques
+                    if (lastHooks == 3 && st.HooksCount < 3)
                     {
-                        AppendLiveLog((sig != lastSig ? "[LIVE CHG] " : "[LIVE] ") + st.ToShortLine(fps));
-                        lastSig = sig;
+                        AppendLiveLog("[ALERTE LIVE] Chute des hooks enhancer : 3/3 -> " + st.HooksCount + "/3 !");
+                        SetStatus("ALERTE LIVE : hooks tombes a " + st.HooksCount + "/3 — relance via bouton 3 !", BadRed);
+                    }
+                    lastHooks = st.HooksCount;
+
+                    string wantBind = selectedAdapterIp;
+                    string wantFriend = currentFriendIp;
+                    bool driftBind = (!string.IsNullOrEmpty(wantBind) && st.Valid && st.BindIp != "0.0.0.0" && st.BindIp != wantBind);
+                    bool driftCave = (currentInjectUnicast && st.Valid && st.CaveEnabled && !string.IsNullOrEmpty(wantFriend) && st.CaveIp != wantFriend);
+
+                    SafeUi(() =>
+                    {
+                        if (lblLiveTelemetry != null && !lblLiveTelemetry.IsDisposed)
+                        {
+                            string line = "PID=" + st.Pid
+                                + " | hooks=" + st.HooksCount + "/3"
+                                + " | bind=" + st.BindIp
+                                + " | cave=" + (st.CaveEnabled ? st.CaveIp : "OFF")
+                                + " | s38=" + (st.SessionPtr != 0 ? st.SessionState38.ToString() : "-")
+                                + " | se=" + st.SyncEnginePtr.ToString("X") + "(r=" + st.NegotiatedRate80 + ")"
+                                + " | wf=" + st.WarmupFlag
+                                + " | chk=" + st.UserChk0.ToString("X") + "/" + st.UserChk1.ToString("X")
+                                + " | RTT=" + rttTxt;
+                            lblLiveTelemetry.Text = line;
+                            lblLiveTelemetry.ForeColor = (!st.AllHooksOk || st.LiveEnhancedLoaded || st.LiveRemasterLoaded || driftBind || driftCave)
+                                ? BadRed : AccentGreen;
+                        }
+                    });
+
+                    if (liveLogActive)
+                    {
+                        string sig = st.StateSignature();
+                        tickCount++;
+                        if (sig != lastSig || (st.SyncEnginePtr != 0 && (tickCount % 3 == 0)) || (tickCount % 15 == 0))
+                        {
+                            AppendLiveLog((sig != lastSig ? "[LIVE CHG] " : "[LIVE] ") + st.ToShortLine(fps));
+                            lastSig = sig;
+                        }
                     }
                 }
             });
+        }
+
+        void CopyDiagnosticReport()
+        {
+            try
+            {
+                var local = BuildContextualSnap(true);
+                Dictionary<string, string> peer;
+                DateTime seen;
+                long rtt;
+                string peerIpCopy;
+                lock (peerLock)
+                {
+                    peer = lastPeerSnap != null ? new Dictionary<string, string>(lastPeerSnap, StringComparer.OrdinalIgnoreCase) : null;
+                    seen = lastPeerSeenUtc;
+                    rtt = lastPeerRttMs;
+                    peerIpCopy = lastPeerIpStr;
+                }
+                bool peerFresh = (peer != null && (DateTime.UtcNow - seen).TotalSeconds <= 60.0);
+                var eval = ParityEvaluator.EvaluateDetailed(local, peerFresh ? peer : null);
+                var probe = GetProbeReport();
+
+                var sb = new StringBuilder();
+                sb.AppendLine("=== RAPPORT DIAGNOSTIC 2 JOUEURS — SCCT FIRST TRY v" + Constants.ClientVersion + " ===");
+                sb.AppendLine("Genere le : " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("Verdict   : " + eval.BannerText);
+                if (peer != null)
+                    sb.AppendLine("Contact P2: " + peerIpCopy + " | il y a " + (int)(DateTime.UtcNow - seen).TotalSeconds + " s | RTT=" + (rtt >= 0 ? (rtt + " ms") : "n/a"));
+                sb.AppendLine();
+
+                sb.AppendLine("--- RADMIN & PARE-FEU ---");
+                sb.AppendLine("P1 (Toi)  : IP=" + local.AdapterIp + " | RadminOk=" + local.RadminOk + " | Svc=" + local.RadminServiceState + " | FwProfile=" + local.FirewallProfile + " | Public=" + local.FirewallPublicActive);
+                if (peer != null)
+                    sb.AppendLine("P2 (Ami)  : IP=" + Get(peer, "adapter_ip") + " | RadminOk=" + Get(peer, "radmin_ok") + " | Svc=" + Get(peer, "radmin_svc") + " | FwProfile=" + Get(peer, "fw_profile"));
+                sb.AppendLine();
+
+                sb.AppendLine("--- SONDES PORTS UDP (9106 / 9100 / 9103 / 9104) ---");
+                if (probe != null && probe.Tested)
+                {
+                    sb.AppendLine("AllOk=" + probe.AllOk + " | " + probe.LocalIp + " <-> " + probe.PeerIp + " | Summary=" + probe.Summary);
+                    if (probe.Entries.Count > 0) sb.Append(probe.FormatTable());
+                    if (!string.IsNullOrEmpty(probe.BlockedDetails)) sb.AppendLine("Blocages : " + probe.BlockedDetails);
+                }
+                else
+                {
+                    sb.AppendLine("Non executees ou invalidees.");
+                }
+                sb.AppendLine();
+
+                sb.AppendLine("--- BLOCAGES & INFOS ---");
+                foreach (var b in eval.LocalBlockers) sb.AppendLine("  [P1] " + b);
+                foreach (var b in eval.RemoteBlockers) sb.AppendLine("  [P2] " + b);
+                foreach (var b in eval.CrossBlockers) sb.AppendLine("  [CROISE] " + b);
+                foreach (var i in eval.Infos) sb.AppendLine("  [INFO] " + i);
+                if (eval.AllDiffs.Count == 0 && eval.PeerConnected) sb.AppendLine("  Aucun blocage.");
+                sb.AppendLine();
+
+                sb.AppendLine("--- DUMPS DESYNC ---");
+                lock (detectedDesyncDumps)
+                {
+                    if (detectedDesyncDumps.Count == 0) sb.AppendLine("  Aucun scct_desync_dump*.txt detecte.");
+                    else foreach (var d in detectedDesyncDumps) sb.AppendLine("  " + d);
+                }
+                sb.AppendLine();
+
+                sb.AppendLine("--- SNAPSHOT JOUEUR 1 (LOCAL) ---");
+                sb.Append(local.ToSummaryText());
+                sb.AppendLine();
+
+                sb.AppendLine("--- SNAPSHOT JOUEUR 2 (AMI) ---");
+                if (peer != null)
+                {
+                    foreach (var kv in peer.OrderBy(k => k.Key))
+                        sb.AppendLine(kv.Key + "=" + kv.Value);
+                }
+                else sb.AppendLine("  (aucune donnee recue)");
+                sb.AppendLine();
+
+                sb.AppendLine("--- DERNIERES LIGNES DU JOURNAL ---");
+                lock (logRingLock)
+                {
+                    int start = Math.Max(0, recentLogs.Count - 30);
+                    for (int i = start; i < recentLogs.Count; i++) sb.AppendLine(recentLogs[i]);
+                }
+
+                Clipboard.SetText(sb.ToString());
+                Log("[RAPPORT] Rapport diagnostic 2 joueurs copie dans le presse-papiers.");
+                SetStatus("Rapport diagnostic 2 joueurs copie dans le presse-papiers !", AccentGreen);
+            }
+            catch (Exception ex)
+            {
+                Log("[ERR] Copie rapport : " + ex.Message);
+            }
         }
 
         async Task InstallWsfAsync()
@@ -2957,7 +5419,18 @@ namespace SCCTFirstTry
             bool ok = false;
             try
             {
-                ok = await Task.Run(() => WidescreenFixHelper.InstallMinimalBorderless(gameDir, null, Log, out err));
+                ok = await Task.Run(() =>
+                {
+                    bool instOk = WidescreenFixHelper.InstallMinimalBorderless(gameDir, null, Log, out err);
+                    if (!instOk) return false;
+                    string iniErr;
+                    if (!IniAuditHelper.Normalize(gameDir, true, true, Log, out iniErr))
+                    {
+                        err = "Fix Focus installe, mais normalisation INI incomplete : " + iniErr;
+                        return false;
+                    }
+                    return true;
+                });
                 if (!ok) Log("[ERR] " + err);
             }
             catch (Exception ex)
@@ -2968,9 +5441,9 @@ namespace SCCTFirstTry
             finally { EndBusy(); }
             await RunLocalCheckAsync(false);
             if (ok)
-                SetStatus("Fix Focus (Borderless) installe — pense a l'installer aussi chez ton ami !", AccentGreen);
+                SetStatus("Fix Focus (Borderless) + INI alignes — installe-le aussi chez ton ami !", AccentGreen);
             else
-                SetStatus("Echec Fix Focus : " + err, BadRed);
+                SetStatus("Echec Fix Focus / INI : " + err, BadRed);
         }
 
         async Task RunLocalCheckAsync(bool repair)
@@ -3098,11 +5571,20 @@ namespace SCCTFirstTry
                             if (rc != 0) Log("[ATTENTION] Le patch --cli a retourne le code " + rc + ".");
                         }
 
-                        // 6. Regles pare-feu Windows (jeu, enhancer, client)
+                        // 6. Normalisation INI Win10/11 (MAXFPS=60, UseFullscreen=False, StartupFullscreen coherent WSF)
+                        bool wsfNow = File.Exists(Path.Combine(sys, Constants.WsfDllRelPath))
+                            && File.Exists(Path.Combine(sys, Constants.WsfAsiRelPath))
+                            && File.Exists(Path.Combine(sys, Constants.WsfIniRelPath));
+                        string iniErr;
+                        bool iniOk = IniAuditHelper.Normalize(gameDir, wsfNow, true, Log, out iniErr);
+                        if (!iniOk) Log("[WARN] Normalisation INI : " + iniErr);
+
+                        // 7. Regles pare-feu Windows (jeu, enhancer, client) + elevation UAC si INI ProgramData protege
                         var fw = GameChecker.CollectSnapshot(gameDir, true);
-                        if ((!fw.FirewallGameOk && File.Exists(exePath)) || !fw.FirewallEnhancerOk || !fw.FirewallSelfOk)
+                        bool needElev = (!fw.FirewallGameOk && File.Exists(exePath)) || !fw.FirewallEnhancerOk || !fw.FirewallSelfOk || !iniOk;
+                        if (needElev)
                         {
-                            Log("Configuration du pare-feu Windows...");
+                            Log("Configuration du pare-feu Windows / INI admin...");
                             if (FirewallHelper.IsAdmin())
                             {
                                 bool o1 = File.Exists(exePath) && FirewallHelper.AddAllowRules(exePath, "SCCT FirstTry - Game");
@@ -3115,7 +5597,7 @@ namespace SCCTFirstTry
                                 var psi = new ProcessStartInfo(Application.ExecutablePath, "--fix-firewall \"" + gameDir + "\"") { Verb = "runas", UseShellExecute = true };
                                 using (var p = Process.Start(psi))
                                 {
-                                    if (p != null && p.WaitForExit(30000) && p.ExitCode == 0) Log("Regles pare-feu appliquees via UAC.");
+                                    if (p != null && p.WaitForExit(30000) && p.ExitCode == 0) Log("Regles pare-feu + INI appliques via UAC.");
                                     else Log("UAC refuse ou echoue.");
                                 }
                             }
@@ -3123,9 +5605,18 @@ namespace SCCTFirstTry
                     }
 
                     var snap = GameChecker.CollectSnapshot(gameDir, true);
-                    snap.Tick60Desired = tick60Desired;
+                    snap = snap.WithRuntimeContext(selectedAdapterIp, selectedAdapterName, currentFriendIp, currentInjectUnicast, tick60Desired, currentRole, GetProbeReport());
                     SetSnap(snap);
 
+                    bool allPkgsOk = !string.IsNullOrEmpty(snap.EchelonHash) && !string.IsNullOrEmpty(snap.EngineHash)
+                        && !string.IsNullOrEmpty(snap.CoreHash) && !string.IsNullOrEmpty(snap.EchelonMenusHash)
+                        && !string.IsNullOrEmpty(snap.EchelonCharacterHash) && !string.IsNullOrEmpty(snap.EchelonIngredientHash)
+                        && !string.IsNullOrEmpty(snap.EchelonPatternHash);
+
+                    AddCheckRow("Radmin VPN (obligatoire)",
+                        snap.RadminOk ? "OK" : "BLOQUE",
+                        snap.RadminDetail,
+                        snap.RadminOk ? AccentGreen : BadRed);
                     AddCheckRow("Dossier du jeu", snap.GameFound ? "OK" : "ERREUR", snap.GameDir, snap.GameFound ? AccentGreen : BadRed);
                     AddCheckRow("Enhancer v" + Constants.EnhancerVersion,
                         (snap.EnhancerPresent && snap.EnhancerHashOk) ? "OK" : "ERREUR",
@@ -3135,6 +5626,10 @@ namespace SCCTFirstTry
                         (snap.ModVersion == Constants.EnhancerVersion && snap.CoopMapCount >= 11) ? "OK" : "ERREUR",
                         "v" + snap.ModVersion + " | " + snap.CoopMapCount + " cartes *_COOP.scl (SHA " + snap.MapsHash + ")",
                         (snap.ModVersion == Constants.EnhancerVersion && snap.CoopMapCount >= 11) ? AccentGreen : BadRed);
+                    AddCheckRow("Packages coop (7 .u)",
+                        allPkgsOk ? "OK" : "ERREUR",
+                        "Core=" + snap.CoreHash + " Echelon=" + snap.EchelonHash + " Engine=" + snap.EngineHash + " Menus=" + snap.EchelonMenusHash + " Char=" + snap.EchelonCharacterHash + " Ingr=" + snap.EchelonIngredientHash + " Pat=" + snap.EchelonPatternHash,
+                        allPkgsOk ? AccentGreen : BadRed);
                     AddCheckRow("EnhancedSCCT / ASI conflits",
                         (!snap.EnhancedActive && !snap.EnhancedScanIncomplete) ? "PROPRE" : "CONFLIT",
                         (!snap.EnhancedActive && !snap.EnhancedScanIncomplete)
@@ -3153,29 +5648,36 @@ namespace SCCTFirstTry
                         (!snap.ExeLaaEnabled && !string.IsNullOrEmpty(snap.ExeHash) && !string.IsNullOrEmpty(snap.ExeBakHash)) ? "PROPRE" : "A REPARER",
                         "exe=" + (string.IsNullOrEmpty(snap.ExeHash) ? "?" : snap.ExeHash) + " | bak=" + (string.IsNullOrEmpty(snap.ExeBakHash) ? "?" : snap.ExeBakHash) + (snap.ExeLaaEnabled ? " | LAA=ON" : " | stock"),
                         (!snap.ExeLaaEnabled && !string.IsNullOrEmpty(snap.ExeHash) && !string.IsNullOrEmpty(snap.ExeBakHash)) ? AccentGreen : WarnAmber);
+                    AddCheckRow("Config INI jeu (Win10/11 + 60 FPS)",
+                        snap.IniAuditOk ? "OK" : "A NORMALISER",
+                        snap.IniAuditOk ? "MAXFPS=60, UseFullscreen=False, mode fenetre/WSF coherent" : snap.IniIssues,
+                        snap.IniAuditOk ? AccentGreen : WarnAmber);
                     AddCheckRow("Anti-Crash Focus (WidescreenFix)",
-                        snap.WidescreenFixInstalled ? (snap.WidescreenFixBorderless ? "OK (Borderless)" : "PARTIEL") : "OPTIONNEL",
+                        snap.WidescreenFixInstalled ? (snap.WidescreenFixBorderless ? "OK (Borderless)" : "PARTIEL") : "RECOMMANDE",
                         snap.WidescreenFixInstalled
                             ? ("3 fichiers OK (SHA " + snap.WidescreenFixHash + (snap.WidescreenFixBorderless ? ", borderless)" : ", ini non borderless)"))
-                            : "Clique 'Fix Focus (Borderless)' si crash Alt-Tab",
-                        snap.WidescreenFixInstalled ? (snap.WidescreenFixBorderless ? AccentGreen : WarnAmber) : TextMuted);
+                            : "Recommande sur Win10/11 — clique 'Fix Focus (Borderless) [Rec.]'",
+                        snap.WidescreenFixInstalled ? (snap.WidescreenFixBorderless ? AccentGreen : WarnAmber) : WarnAmber);
                     AddCheckRow("Pare-feu Windows (3/3)",
                         (snap.FirewallGameOk && snap.FirewallEnhancerOk && snap.FirewallSelfOk) ? "OK" : "A REPARER",
-                        "jeu=" + (snap.FirewallGameOk ? "OK" : "KO") + " | enhancer=" + (snap.FirewallEnhancerOk ? "OK" : "KO") + " | parite9106=" + (snap.FirewallSelfOk ? "OK" : "KO"),
-                        (snap.FirewallGameOk && snap.FirewallEnhancerOk && snap.FirewallSelfOk) ? AccentGreen : BadRed);
+                        "jeu=" + (snap.FirewallGameOk ? "OK" : "KO") + " | enhancer=" + (snap.FirewallEnhancerOk ? "OK" : "KO") + " | parite9106=" + (snap.FirewallSelfOk ? "OK" : "KO") + " | profil=" + snap.FirewallProfile,
+                        (snap.FirewallGameOk && snap.FirewallEnhancerOk && snap.FirewallSelfOk) ? (snap.FirewallPublicActive ? WarnAmber : AccentGreen) : BadRed);
                     AddCheckRow("Steam ouvert",
                         snap.SteamRunning ? "OK" : "OUVRIR",
                         snap.SteamRunning ? "Steam est ouvert (lance le jeu via le bouton 3 ici)" : "Clique 'Ouvrir Steam' AVANT le bouton 3",
                         snap.SteamRunning ? AccentGreen : WarnAmber);
 
+                    UpdateRadminBadge();
+                    UpdateRoleGuideAndBanner();
+
                     if (snap.AllLocalOk)
                     {
-                        SetStatus("Installation 100% CLEAN — teste la parite (2) puis lance ici (3) !", AccentGreen);
+                        SetStatus("Installation 100% CLEAN + Radmin OK — clique '2. Tester parite & ports' !", AccentGreen);
                         Log("Verification locale : 100% PROPRE.");
                     }
                     else
                     {
-                        SetStatus("Clique sur '1. Preparer / Reparer (Clean)' pour tout aligner.", WarnAmber);
+                        SetStatus("Clique sur '1. Preparer / Reparer (Clean + INI)' et verifie Radmin VPN.", WarnAmber);
                     }
                 });
             }
@@ -3195,91 +5697,117 @@ namespace SCCTFirstTry
             IPAddress ip;
             if (!IPAddress.TryParse(ipStr, out ip))
             {
-                Log("Entre d'abord l'IP VPN/LAN de ton ami (ex: 26.x.x.x sur Radmin).");
+                Log("Entre d'abord l'IP Radmin VPN de ton ami (26.x.x.x).");
                 SetStatus("IP ami manquante ou invalide.", WarnAmber);
                 EndBusy();
                 return;
             }
+            if (!RadminHelper.IsRadminIp(ipStr))
+                Log("[ATTENTION] L'IP ami (" + ipStr + ") n'est pas une IP Radmin VPN (26.x.x.x) !");
+
+            IPAddress bindIp = null;
+            if (!string.IsNullOrEmpty(selectedAdapterIp)) IPAddress.TryParse(selectedAdapterIp, out bindIp);
+            if (bindIp == null || !RadminHelper.IsRadminIp(selectedAdapterIp))
+                Log("[ATTENTION] Ta carte selectionnee (" + selectedAdapterIp + ") n'est pas Radmin VPN (26.x.x.x) !");
 
             string gameDir = txtGameDir.Text.Trim();
-            Log("Test de parite vers " + ipStr + " (UDP " + Constants.ParityPort + ")...");
+            Log("Test complet parite + sondes UDP 9106/9100/9103/9104 vers " + ipStr + "...");
 
             try
             {
+                var local = await Task.Run(() =>
+                {
+                    var s = GameChecker.CollectSnapshot(gameDir, true);
+                    return s.WithRuntimeContext(selectedAdapterIp, selectedAdapterName, ipStr, currentInjectUnicast, tick60Desired, currentRole, GetProbeReport());
+                });
+                SetSnap(local);
+
+                if (parityNode == null)
+                {
+                    Log("[ERR] Listener UDP 9106 inactif.");
+                    SetStatus("Erreur listener UDP 9106.", BadRed);
+                    return;
+                }
+
+                // 1. Ping ICMP informatif
                 await Task.Run(() =>
                 {
-                    var local = GameChecker.CollectSnapshot(gameDir, true);
-                    local.Tick60Desired = tick60Desired;
-                    SetSnap(local);
-
                     try
                     {
                         using (var pinger = new Ping())
                         {
-                            var pr = pinger.Send(ip, 2000);
+                            var pr = pinger.Send(ip, 1500);
                             Log(pr.Status == IPStatus.Success
                                 ? ("  [PING] ICMP OK en " + pr.RoundtripTime + " ms")
-                                : ("  [PING] Pas de reponse ICMP (" + pr.Status + ")."));
+                                : ("  [PING] Pas de reponse ICMP (" + pr.Status + " — normal si pare-feu bloque ICMP)."));
                         }
                     }
                     catch { }
-
-                    try
-                    {
-                        using (var cli = new UdpClient())
-                        {
-                            cli.Client.ReceiveTimeout = 3000;
-                            byte[] req = Encoding.UTF8.GetBytes("SCCT_PARITY_PING");
-                            var sw = Stopwatch.StartNew();
-                            cli.Send(req, req.Length, new IPEndPoint(ip, Constants.ParityPort));
-
-                            byte[] resp = null;
-                            var rem = new IPEndPoint(IPAddress.Any, 0);
-                            while (sw.ElapsedMilliseconds < 3200)
-                            {
-                                byte[] pkt = cli.Receive(ref rem);
-                                if (rem.Address.Equals(ip) && rem.Port == Constants.ParityPort)
-                                {
-                                    resp = pkt;
-                                    break;
-                                }
-                            }
-                            sw.Stop();
-                            if (resp == null) { Log("  [PARITE] Aucune reponse valide depuis " + ipStr + "."); return; }
-
-                            string text = Encoding.UTF8.GetString(resp);
-                            if (!text.StartsWith("SCCT_PARITY_PONG")) { Log("  [PARITE] Reponse inattendue."); return; }
-
-                            var r = LocalSnapshot.ParseMap(text);
-                            List<string> diffs, infos;
-                            ParityEvaluator.Evaluate(local, r, out diffs, out infos);
-
-                            foreach (var info in infos) Log("  [INFO] " + info);
-
-                            string rHost = Get(r, "host");
-                            string rVer = Get(r, "client_ver");
-                            bool rRunning = (Get(r, "game_running") == "1");
-                            if (diffs.Count == 0)
-                            {
-                                string liveTag = (local.GameRunning && rRunning) ? " + LIVE HOOKS & NETVER OK" : "";
-                                Log("  [PARITE 100% OK] " + rHost + " (v" + rVer + ") en " + sw.ElapsedMilliseconds + " ms" + liveTag + " !");
-                                SetStatus("PARITE 100% OK avec " + rHost + " (" + sw.ElapsedMilliseconds + " ms)" + liveTag, AccentGreen);
-                            }
-                            else
-                            {
-                                Log("  [ECARTS DETECTES] avec " + rHost + " :");
-                                foreach (var d in diffs) Log("    - " + d);
-                                SetStatus("PARITE KO : " + diffs.Count + " ecart(s) — voir journal.", BadRed);
-                            }
-                        }
-                    }
-                    catch (SocketException)
-                    {
-                        Log("  [PARITE] Aucune reponse sur UDP " + Constants.ParityPort + ". Verifie que ton ami a ouvert SCCTFirstTry.exe et est sur le meme VPN.");
-                        SetStatus("Ami injoignable sur UDP " + Constants.ParityPort + ".", WarnAmber);
-                    }
-                    catch (Exception ex) { Log("  [PARITE] Erreur : " + ex.Message); }
                 });
+
+                // 2. Sondes UDP bidirectionnelles sur les 4 ports (seulement si jeu/enhancer fermes)
+                if (!IsGameOrEnhancerActiveNow())
+                {
+                    Log("  [PORTS] Test bidirectionnel UDP 9106 / 9100 / 9103 / 9104 en cours...");
+                    var report = await parityNode.RunBidirectionalPortProbeAsync(bindIp, ip, local.FirewallPublicActive, cts.Token);
+                    if (report.BusyGameRunning)
+                    {
+                        Log("  [PORTS] Ignore : " + report.Error);
+                    }
+                    else if (!report.Tested)
+                    {
+                        Log("  [PORTS] Echec : " + report.Error);
+                        SetProbeReport(null);
+                        UpdatePortsBadge(null);
+                    }
+                    else
+                    {
+                        SetProbeReport(report);
+                        UpdatePortsBadge(report);
+                        foreach (var line in report.FormatTable().Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                            Log(line);
+                        if (report.AllOk)
+                            Log("  [PORTS] 4/4 ports UDP OUVERTS dans les 2 sens (" + report.Summary + ") !");
+                        else
+                            Log("  [PORTS BLOQUES] " + report.BlockedDetails);
+                    }
+                }
+                else
+                {
+                    Log("  [PORTS] Jeu/enhancer deja ouvert : sondes 9100/9103/9104 sautees (echange parite live 9106 uniquement).");
+                }
+
+                // 3. Synchronisation parite complete avec le dernier resultat de ports
+                local = BuildContextualSnap(true);
+                SetSnap(local);
+                var sync = await parityNode.SendParitySyncAsync(bindIp, ip, local, 3000, cts.Token);
+                if (!sync.Ok || sync.RemoteMap == null)
+                {
+                    Log("  [PARITE] " + sync.Error + " Verifie que ton ami a ouvert SCCTFirstTry.exe v" + Constants.ClientVersion + " sur Radmin VPN.");
+                    SetStatus("Ami injoignable sur UDP " + Constants.ParityPort + ".", WarnAmber);
+                    UpdateRoleGuideAndBanner();
+                    return;
+                }
+
+                UpdatePeerCache(ip, sync.RemoteMap, sync.RttMs);
+                var eval = ParityEvaluator.EvaluateDetailed(local, sync.RemoteMap);
+                foreach (var info in eval.Infos) Log("  [INFO] " + info);
+
+                string rHost = Get(sync.RemoteMap, "host");
+                string rVer = Get(sync.RemoteMap, "client_ver");
+                if (eval.Parity2Of2Ready)
+                {
+                    Log("  [PARITE 2/2 PRETE] " + rHost + " (v" + rVer + ") en " + sync.RttMs + " ms !");
+                    SetStatus("PARITE 2/2 PRETE avec " + rHost + " (" + sync.RttMs + " ms) — passe a l'etape 3 !", AccentGreen);
+                }
+                else
+                {
+                    Log("  [ECARTS DETECTES] avec " + rHost + " :");
+                    foreach (var d in eval.LocalBlockers) Log("    - [TOI] " + d);
+                    foreach (var d in eval.RemoteBlockers) Log("    - [AMI] " + d);
+                    foreach (var d in eval.CrossBlockers) Log("    - [CROISE] " + d);
+                    SetStatus("PARITE BLOQUEE : " + eval.AllDiffs.Count + " ecart(s) — voir journal.", BadRed);
+                }
             }
             catch (Exception ex)
             {
@@ -3292,43 +5820,79 @@ namespace SCCTFirstTry
         async Task LaunchOrAttachAsync()
         {
             if (!TryBeginBusy()) return;
-            SaveConfigFromUi();
-
-            string gameDir = txtGameDir.Text.Trim();
-            string enhExe = Path.Combine(gameDir, Constants.EnhancerFileName);
-            if (!File.Exists(enhExe))
-            {
-                Log("Clique d'abord sur '1. Preparer / Reparer (Clean)'.");
-                SetStatus("Lance d'abord l'etape 1 (Preparer / Reparer).", WarnAmber);
-                EndBusy();
-                return;
-            }
-            if (!GameChecker.IsProcessRunning("steam"))
-            {
-                Log("Steam n'est pas ouvert ! Clique 'Ouvrir Steam' d'abord (sinon exit code 53).");
-                SetStatus("Ouvre Steam avant de lancer le coop.", BadRed);
-                EndBusy();
-                return;
-            }
-
-            var sel = cmbAdapter.SelectedItem as AdapterChoice;
-            string bindIpStr = sel != null ? sel.Ip : "";
-            IPAddress bindIp = null;
-            IPAddress.TryParse(bindIpStr, out bindIp);
-
-            string friendIpStr = txtFriendIp.Text.Trim();
-            IPAddress friendIp = null;
-            bool injectUnicast = chkInjectUnicast.Checked && IPAddress.TryParse(friendIpStr, out friendIp);
-            if (injectUnicast && bindIp != null && !GameChecker.SameVpnFamily(bindIp, friendIp))
-            {
-                Log("[ATTENTION] IP ami (" + friendIpStr + ") != reseau de ta carte (" + bindIpStr + ") -> injection unicast ignoree !");
-                injectUnicast = false;
-                friendIp = null;
-            }
-            bool tick60 = chkTick60.Checked;
-
+            launchingOrAttaching = true;
             try
             {
+                SaveConfigFromUi();
+
+                // Liberer immediatement tout listener de sonde 9100/9103/9104 avant de lancer l'enhancer
+                if (parityNode != null) parityNode.StopTempProbeListeners();
+
+                string gameDir = txtGameDir.Text.Trim();
+                string enhExe = Path.Combine(gameDir, Constants.EnhancerFileName);
+                if (!File.Exists(enhExe))
+                {
+                    Log("Clique d'abord sur '1. Preparer / Reparer (Clean + INI)'.");
+                    SetStatus("Lance d'abord l'etape 1 (Preparer / Reparer).", WarnAmber);
+                    return;
+                }
+                if (!GameChecker.IsProcessRunning("steam"))
+                {
+                    Log("Steam n'est pas ouvert ! Clique 'Ouvrir Steam' d'abord (sinon exit code 53).");
+                    SetStatus("Ouvre Steam avant de lancer le coop.", BadRed);
+                    return;
+                }
+
+                // Garde-fou parite 2/2 avant lancement (contournable avec chkForceLaunch pour debug)
+                Dictionary<string, string> peer;
+                DateTime seen;
+                lock (peerLock)
+                {
+                    peer = lastPeerSnap != null ? new Dictionary<string, string>(lastPeerSnap, StringComparer.OrdinalIgnoreCase) : null;
+                    seen = lastPeerSeenUtc;
+                }
+                bool peerFresh = (peer != null && (DateTime.UtcNow - seen).TotalSeconds <= 30.0);
+                var preLocal = BuildContextualSnap(false);
+                var preEval = ParityEvaluator.EvaluateDetailed(preLocal, peerFresh ? peer : null);
+                if (!preEval.Parity2Of2Ready && !chkForceLaunch.Checked)
+                {
+                    var msgSb = new StringBuilder();
+                    msgSb.AppendLine("La parite 2/2 n'est pas prete :");
+                    msgSb.AppendLine();
+                    if (!preEval.PeerConnected)
+                        msgSb.AppendLine("- Aucun contact recent avec l'ami sur UDP 9106.");
+                    foreach (var b in preEval.AllDiffs.Take(8))
+                        msgSb.AppendLine("- " + b);
+                    if (preEval.AllDiffs.Count > 8)
+                        msgSb.AppendLine("- ... et " + (preEval.AllDiffs.Count - 8) + " autre(s) ecart(s).");
+                    msgSb.AppendLine();
+                    msgSb.AppendLine("Lancer quand meme ? (Recommande : Non)");
+
+                    var choice = MessageBox.Show(msgSb.ToString(), "Parite 2/2 non prete", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                    if (choice != DialogResult.Yes)
+                    {
+                        Log("Lancement annule (parite 2/2 non prete).");
+                        SetStatus("Lancement annule — corrige les ecarts puis clique '2. Tester parite & ports'.", WarnAmber);
+                        return;
+                    }
+                }
+
+                var sel = cmbAdapter.SelectedItem as AdapterChoice;
+                string bindIpStr = RadminHelper.CanonicalIp(sel != null ? sel.Ip : "");
+                IPAddress bindIp = null;
+                IPAddress.TryParse(bindIpStr, out bindIp);
+
+                string friendIpStr = RadminHelper.CanonicalIp(txtFriendIp.Text.Trim());
+                IPAddress friendIp = null;
+                bool injectUnicast = chkInjectUnicast.Checked && IPAddress.TryParse(friendIpStr, out friendIp);
+                if (injectUnicast && bindIp != null && !GameChecker.SameVpnFamily(bindIp, friendIp))
+                {
+                    Log("[ATTENTION] IP ami (" + friendIpStr + ") != reseau de ta carte (" + bindIpStr + ") -> injection unicast ignoree !");
+                    injectUnicast = false;
+                    friendIp = null;
+                }
+                bool tick60 = chkTick60.Checked;
+
                 await Task.Run(() =>
                 {
                     var initialProcs = Process.GetProcessesByName("splintercell3");
@@ -3408,7 +5972,6 @@ namespace SCCTFirstTry
                         return;
                     }
 
-                    // Si l'enhancer parent vient de lancer le jeu, attendre jusqu'a 8 s que les hooks apparaissent avant de conclure
                     var pre = MemoryPatcher.ReadLiveStats(stablePid, gameDir);
                     if (!alreadyRunning && !pre.AllHooksOk)
                     {
@@ -3479,6 +6042,8 @@ namespace SCCTFirstTry
                     if (!tickOk) Log((tick60 ? "Patch 60 Hz" : "Restore 35 Hz") + " echoue : " + tickErr);
 
                     AppendLiveLog("[VERIF LIVE] " + post.ToShortLine(0));
+                    bool bindOk = !string.IsNullOrEmpty(bindIpStr) ? (post.BindIp == bindIpStr) : (post.BindIp != "0.0.0.0");
+                    bool caveOk = injectUnicast ? (post.CaveEnabled && post.CaveIp == friendIpStr) : !post.CaveEnabled;
                     bool allGood = post.Valid
                         && post.AllHooksOk
                         && post.ModulesScanned
@@ -3486,17 +6051,21 @@ namespace SCCTFirstTry
                         && post.NetVerOk
                         && !post.LiveEnhancedLoaded
                         && !post.LiveRemasterLoaded
-                        && (injectUnicast ? post.CaveEnabled : !post.CaveEnabled)
+                        && bindOk
+                        && caveOk
                         && (tick60 ? (post.TickHz == 60 && post.DeltaPatched) : (post.TickHz == 35 && !post.DeltaPatched));
 
                     if (allGood)
                     {
                         string mode = tick60 ? "60 Hz (PeriodDelta)" : "35 Hz vanilla";
-                        SetStatus("PRET LIVE (PID " + stablePid + " | hooks 3/3 OK | nv=" + post.NetVerStr + " | " + mode + ") — Coop -> Enhanced Coop !", AccentGreen);
+                        string roleAct = (Constants.NormalizeRole(currentRole) == Constants.RoleHost)
+                            ? "Coop -> Enhanced Coop -> Creer"
+                            : "attendre Hote puis Coop -> Enhanced Coop -> Rejoindre";
+                        SetStatus("PRET LIVE (PID " + stablePid + " | hooks 3/3 OK | bind=" + post.BindIp + " | " + mode + ") — " + roleAct, AccentGreen);
                     }
                     else
                     {
-                        SetStatus("Attention : verification live incomplete (" + post.HooksCount + "/3 hooks, nv=" + post.NetVerStr + ") — voir journal.", BadRed);
+                        SetStatus("Verification live incomplete (" + post.HooksCount + "/3 hooks, bind=" + post.BindIp + ", nv=" + post.NetVerStr + ") — voir journal.", BadRed);
                     }
                 });
             }
@@ -3505,14 +6074,20 @@ namespace SCCTFirstTry
                 Log("Erreur lancement/attachement : " + ex.Message);
                 SetStatus("Erreur : " + ex.Message, BadRed);
             }
-            finally { EndBusy(); }
+            finally
+            {
+                launchingOrAttaching = false;
+                EndBusy();
+            }
         }
 
         async Task LaunchOnlineModeAsync(bool isHost)
         {
             if (!TryBeginBusy()) return;
+            launchingOrAttaching = true;
             try
             {
+                if (parityNode != null) parityNode.StopTempProbeListeners();
                 string gameDir = txtGameDir.Text.Trim();
                 string enhExe = Path.Combine(gameDir, Constants.EnhancerFileName);
                 if (!File.Exists(enhExe)) { Log("Clique d'abord sur '1. Preparer / Reparer'."); return; }
@@ -3535,7 +6110,7 @@ namespace SCCTFirstTry
                 });
             }
             catch (Exception ex) { Log("Erreur Code ami : " + ex.Message); }
-            finally { EndBusy(); }
+            finally { launchingOrAttaching = false; EndBusy(); }
         }
 
         async Task RestoreAsync()
@@ -3551,7 +6126,7 @@ namespace SCCTFirstTry
             }
 
             var confirm = MessageBox.Show(
-                "Desinstaller scct_enhanced_coop v1.3.0 (--restore) et restaurer _EnhancedSCCT_backup / _Remaster_backup (WidescreenFix preserve) ?",
+                "Desinstaller scct_enhanced_coop v1.3.0 (--restore) et restaurer _EnhancedSCCT_backup / _Remaster_backup / _Ini_backup (WidescreenFix preserve) ?",
                 "Restaurer les backups", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (confirm != DialogResult.Yes) { EndBusy(); return; }
 
@@ -3562,6 +6137,14 @@ namespace SCCTFirstTry
                     string enhExe = Path.Combine(gameDir, Constants.EnhancerFileName);
                     if (File.Exists(enhExe))
                     {
+                        long enhSize = new FileInfo(enhExe).Length;
+                        string enhHash = GameChecker.FullSha256File(enhExe);
+                        if (enhSize != Constants.EnhancerExpectedSize || !enhHash.Equals(Constants.EnhancerExpectedSha256, StringComparison.OrdinalIgnoreCase))
+                        {
+                            SetStatus("Restauration annulee : scct_coop_enhancer-1.3.0.exe corrompu/modifie !", BadRed);
+                            Log("[ERR] SHA-256 ou taille enhancer invalide avant --restore.");
+                            return;
+                        }
                         Log("Execution de --restore...");
                         int rc = RunProcessCapture(enhExe, "--restore --game-dir \"" + gameDir + "\"", gameDir, 120000);
                         Log("--restore termine (code " + rc + ").");
@@ -3575,7 +6158,17 @@ namespace SCCTFirstTry
                     string sys = Path.Combine(gameDir, "System");
                     bool ok1 = RestoreFolder(Path.Combine(gameDir, "_EnhancedSCCT_backup", "System"), sys, "");
                     bool ok2 = RestoreFolder(Path.Combine(gameDir, "_Remaster_backup", "System"), sys, "");
-                    if (ok1 && ok2) SetStatus("Restauration terminee.", AccentGreen);
+                    bool ok3 = RestoreFolder(Path.Combine(gameDir, "_Ini_backup", "System"), sys, "");
+                    bool ok4 = true;
+                    string pdBackup = Path.Combine(gameDir, "_Ini_backup", "ProgramData");
+                    if (Directory.Exists(pdBackup))
+                    {
+                        string pdIni = IniAuditHelper.GetProgramDataIniPath();
+                        if (!string.IsNullOrEmpty(pdIni))
+                            ok4 = RestoreFolder(pdBackup, Path.GetDirectoryName(pdIni), "");
+                        else ok4 = false;
+                    }
+                    if (ok1 && ok2 && ok3 && ok4) SetStatus("Restauration terminee.", AccentGreen);
                     else SetStatus("Restauration incomplete — voir journal.", WarnAmber);
                 });
             }
@@ -3620,17 +6213,10 @@ namespace SCCTFirstTry
                         continue;
                     }
                     string dst = Path.Combine(dstDir, name);
-                    if (File.Exists(dst))
-                    {
-                        string tmp = dst + ".restore_tmp";
-                        File.Copy(f, tmp, true);
-                        GameChecker.SafeReplaceFile(tmp, dst);
-                        File.Delete(f);
-                    }
-                    else
-                    {
-                        File.Move(f, dst);
-                    }
+                    string tmp = dst + ".restore_tmp";
+                    File.Copy(f, tmp, true);
+                    GameChecker.SafeReplaceFile(tmp, dst);
+                    File.Delete(f);
                     Log("Restaure : " + rel);
                 }
                 catch (Exception ex)
@@ -3756,6 +6342,419 @@ namespace SCCTFirstTry
                 p.BeginErrorReadLine();
                 if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } return -2; }
                 return p.ExitCode;
+            }
+        }
+    }
+
+    static class SelfTestRunner
+    {
+        static int passed = 0;
+        static int failed = 0;
+
+        static void Check(string name, bool cond, string detail)
+        {
+            if (cond)
+            {
+                passed++;
+                Console.WriteLine("[PASS] " + name);
+            }
+            else
+            {
+                failed++;
+                Console.WriteLine("[FAIL] " + name + (string.IsNullOrEmpty(detail) ? "" : (" :: " + detail)));
+            }
+        }
+
+        static LocalSnapshot MakeAlignedSnap(string adapterIp, string friendIp, string role, bool live)
+        {
+            var s = new LocalSnapshot
+            {
+                ClientVersion = Constants.ClientVersion,
+                HostName = role == Constants.RoleHost ? "PC-HOST" : "PC-CLIENT",
+                GameFound = true,
+                ModVersion = Constants.EnhancerVersion,
+                EnhancerPresent = true,
+                EnhancerHashOk = true,
+                EnhancerSize = Constants.EnhancerExpectedSize,
+                EnhancedActive = false,
+                EnhancedScanIncomplete = false,
+                AudioLeftoversActive = false,
+                RemasterActive = false,
+                WidescreenFixInstalled = true,
+                WidescreenFixBorderless = true,
+                WidescreenFixHash = "531c6c64d8ee",
+                CoopMapCount = 12,
+                MapsHash = "ac0fc1e429af",
+                ExeHash = "6080889813d3",
+                ExeBakHash = "54df25b23835",
+                EchelonHash = "a3fe9820e4eb",
+                EngineHash = "eb665e5e4308",
+                CoreHash = "111111111111",
+                EchelonMenusHash = "222222222222",
+                EchelonCharacterHash = "333333333333",
+                EchelonIngredientHash = "444444444444",
+                EchelonPatternHash = "555555555555",
+                ExeLaaEnabled = false,
+                AudioLanguage = "fra",
+                SteamRunning = true,
+                FirewallGameOk = true,
+                FirewallEnhancerOk = true,
+                FirewallSelfOk = true,
+                FirewallProfile = "Prive",
+                FirewallPublicActive = false,
+                Tick60Desired = false,
+                AdapterIp = adapterIp,
+                FriendIp = friendIp,
+                InjectUnicast = true,
+                RadminOk = true,
+                RadminServiceState = "Running",
+                RadminDetail = "Radmin VPN OK",
+                PortsTested = true,
+                PortsOk = true,
+                PortsSummary = "9106:2ms(0%),9100:2ms(0%),9103:2ms(0%),9104:2ms(0%)",
+                Role = role,
+                IniAuditOk = true,
+                IniIssues = "",
+                GameRunning = live
+            };
+
+            if (live)
+            {
+                s.LiveGameProcCount = 1;
+                s.LiveValid = true;
+                s.LiveHooksCount = 3;
+                s.LiveAllHooksOk = true;
+                s.LiveBindIp = adapterIp;
+                s.LiveCaveEnabled = true;
+                s.LiveCaveIp = friendIp;
+                s.LiveTickHz = 35;
+                s.LiveDeltaPatched = false;
+                s.LiveModulesScanned = true;
+                s.LiveNetVerReadOk = true;
+                s.LiveNetVerOk = true;
+                s.LiveNetVerPatchedByEnhanced = false;
+                s.LiveNetVerStr = Constants.ExpectedStockNetVersion;
+                s.LiveEnhancedLoaded = false;
+                s.LiveRemasterLoaded = false;
+                s.LiveWsfLoaded = true;
+            }
+            return s;
+        }
+
+        public static bool RunAll()
+        {
+            passed = 0;
+            failed = 0;
+            Console.WriteLine("=== SCCT First Try v" + Constants.ClientVersion + " Self-Test ===");
+
+            TestRadminHelpers();
+            TestParityMatrix();
+            TestIniAuditAndNormalize();
+            TestUdpLoopbackAndPorts();
+
+            Console.WriteLine("=== RESULTAT : " + passed + " PASS / " + failed + " FAIL ===");
+            return failed == 0;
+        }
+
+        static void TestRadminHelpers()
+        {
+            Check("Radmin IP 26.249.126.111 reconnue", RadminHelper.IsRadminIp("26.249.126.111"), "");
+            Check("Radmin IP 192.168.1.10 rejetee", !RadminHelper.IsRadminIp("192.168.1.10"), "");
+            Check("Radmin IP 10.8.0.2 rejetee", !RadminHelper.IsRadminIp("10.8.0.2"), "");
+            Check("Radmin IP 127.0.0.1 rejetee", !RadminHelper.IsRadminIp("127.0.0.1"), "");
+            Check("Radmin IP 0.0.0.0 rejetee", !RadminHelper.IsRadminIp("0.0.0.0"), "");
+            Check("LAN prive 192.168.1.147 detecte", RadminHelper.IsPrivateLanIp("192.168.1.147"), "");
+            Check("LAN prive 10.0.0.5 detecte", RadminHelper.IsPrivateLanIp("10.0.0.5"), "");
+            Check("Radmin 26.10.0.1 != LAN prive", !RadminHelper.IsPrivateLanIp("26.10.0.1"), "");
+
+            var rad = RadminHelper.InspectCurrentHost("");
+            Check("InspectCurrentHost sans exception", rad != null && !string.IsNullOrEmpty(rad.ServiceState), "svc=" + (rad != null ? rad.ServiceState : "null"));
+
+            var adapters = GameChecker.ListNetworkAdapters();
+            if (adapters.Count > 0 && adapters.Any(a => a.IsRadmin && RadminHelper.IsRadminIp(a.Ip)))
+                Check("Adaptateur Radmin VPN prioritaire en index 0", adapters[0].IsRadmin && RadminHelper.IsRadminIp(adapters[0].Ip), "idx0=" + adapters[0].ToString());
+        }
+
+        static void TestParityMatrix()
+        {
+            // Alignes pre-lancement
+            var aPre = MakeAlignedSnap("26.10.0.1", "26.10.0.2", Constants.RoleHost, false);
+            var bPre = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, false);
+            var eOk = ParityEvaluator.EvaluateDetailed(aPre, LocalSnapshot.ParseMap(bPre.Serialize()));
+            Check("Parite pre-lancement alignee => READY 2/2", eOk.Parity2Of2Ready, string.Join(" | ", eOk.AllDiffs.ToArray()));
+
+            // Alignes LIVE
+            var aLive = MakeAlignedSnap("26.10.0.1", "26.10.0.2", Constants.RoleHost, true);
+            var bLive = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, true);
+            var eLiveOk = ParityEvaluator.EvaluateDetailed(aLive, LocalSnapshot.ParseMap(bLive.Serialize()));
+            Check("Parite LIVE alignee => READY 2/2", eLiveOk.Parity2Of2Ready, string.Join(" | ", eLiveOk.AllDiffs.ToArray()));
+
+            // IP ami inversee/fausse (cote local)
+            var badFr1 = MakeAlignedSnap("26.10.0.1", "26.10.0.99", Constants.RoleHost, false);
+            var eBadFr1 = ParityEvaluator.EvaluateDetailed(badFr1, LocalSnapshot.ParseMap(bPre.Serialize()));
+            Check("Rejet IP ami fausse (local)", !eBadFr1.Parity2Of2Ready && eBadFr1.CrossBlockers.Any(x => x.Contains("TON PC")), "");
+
+            // IP ami inversee/fausse (cote ami)
+            var badFr2 = MakeAlignedSnap("26.10.0.2", "26.10.0.99", Constants.RoleClient, false);
+            var eBadFr2 = ParityEvaluator.EvaluateDetailed(aPre, LocalSnapshot.ParseMap(badFr2.Serialize()));
+            Check("Rejet IP ami fausse (ami)", !eBadFr2.Parity2Of2Ready && eBadFr2.CrossBlockers.Any(x => x.Contains("AMI")), "");
+
+            // Adaptateur LAN 192.168 / 10.x
+            var badLan = MakeAlignedSnap("192.168.1.50", "26.10.0.2", Constants.RoleHost, false);
+            var eBadLan = ParityEvaluator.EvaluateDetailed(badLan, LocalSnapshot.ParseMap(bPre.Serialize()));
+            Check("Rejet adaptateur LAN 192.168.x.x", !eBadLan.Parity2Of2Ready && eBadLan.LocalBlockers.Any(x => x.Contains("LAN/Wi-Fi")), "");
+
+            var badLanRemote = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, false);
+            badLanRemote.AdapterIp = "10.0.0.20"; badLanRemote.RadminOk = false;
+            var eBadLanR = ParityEvaluator.EvaluateDetailed(aPre, LocalSnapshot.ParseMap(badLanRemote.Serialize()));
+            Check("Rejet adaptateur LAN 10.x.x.x (ami)", !eBadLanR.Parity2Of2Ready && eBadLanR.RemoteBlockers.Any(x => x.Contains("LAN/Wi-Fi")), "");
+
+            // live_bind != Radmin / == 0.0.0.0
+            var badBind0 = MakeAlignedSnap("26.10.0.1", "26.10.0.2", Constants.RoleHost, true);
+            badBind0.LiveBindIp = "0.0.0.0";
+            var eBadBind0 = ParityEvaluator.EvaluateDetailed(badBind0, LocalSnapshot.ParseMap(bLive.Serialize()));
+            Check("Rejet live_bind == 0.0.0.0", !eBadBind0.Parity2Of2Ready && eBadBind0.LocalBlockers.Any(x => x.Contains("BindIP")), "");
+
+            var badBindLan = MakeAlignedSnap("26.10.0.1", "26.10.0.2", Constants.RoleHost, true);
+            badBindLan.LiveBindIp = "192.168.1.50";
+            var eBadBindLan = ParityEvaluator.EvaluateDetailed(badBindLan, LocalSnapshot.ParseMap(bLive.Serialize()));
+            Check("Rejet live_bind LAN 192.168.x.x", !eBadBindLan.Parity2Of2Ready && eBadBindLan.LocalBlockers.Any(x => x.Contains("26.x.x.x")), "");
+
+            // live_cave_ip != peer adapter_ip (2 cotes)
+            var badCaveL = MakeAlignedSnap("26.10.0.1", "26.10.0.2", Constants.RoleHost, true);
+            badCaveL.LiveCaveIp = "26.10.0.99";
+            var eBadCaveL = ParityEvaluator.EvaluateDetailed(badCaveL, LocalSnapshot.ParseMap(bLive.Serialize()));
+            Check("Rejet live_cave_ip != IP ami (local)", !eBadCaveL.Parity2Of2Ready && eBadCaveL.CrossBlockers.Any(x => x.Contains("live_cave_ip")), "");
+
+            var badCaveR = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, true);
+            badCaveR.LiveCaveIp = "26.10.0.88";
+            var eBadCaveR = ParityEvaluator.EvaluateDetailed(aLive, LocalSnapshot.ParseMap(badCaveR.Serialize()));
+            Check("Rejet live_cave_ip != IP local (ami)", !eBadCaveR.Parity2Of2Ready && eBadCaveR.CrossBlockers.Any(x => x.Contains("live_cave_ip")), "");
+
+            // EnhancedSCCT disque + live + NetVersion
+            var badEnhD = MakeAlignedSnap("26.10.0.1", "26.10.0.2", Constants.RoleHost, false);
+            badEnhD.EnhancedActive = true;
+            Check("Rejet EnhancedSCCT disque", !ParityEvaluator.EvaluateDetailed(badEnhD, LocalSnapshot.ParseMap(bPre.Serialize())).Parity2Of2Ready, "");
+
+            var badEnhM = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, true);
+            badEnhM.LiveEnhancedLoaded = true; badEnhM.LiveNetVerPatchedByEnhanced = true; badEnhM.LiveNetVerOk = false; badEnhM.LiveNetVerStr = "1.05.158";
+            var eBadEnhM = ParityEvaluator.EvaluateDetailed(aLive, LocalSnapshot.ParseMap(badEnhM.Serialize()));
+            Check("Rejet EnhancedSCCT memoire / NetVersion", !eBadEnhM.Parity2Of2Ready && eBadEnhM.RemoteBlockers.Any(x => x.Contains("EnhancedSCCT")), "");
+
+            // Mismatch TickHz / PeriodDelta
+            var badTick = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, true);
+            badTick.LiveTickHz = 60; badTick.LiveDeltaPatched = true;
+            var eBadTick = ParityEvaluator.EvaluateDetailed(aLive, LocalSnapshot.ParseMap(badTick.Serialize()));
+            Check("Rejet mismatch TickHz/PeriodDelta", !eBadTick.Parity2Of2Ready && eBadTick.CrossBlockers.Any(x => x.Contains("TickHz")), "");
+
+            // Mismatch WidescreenFix (presence & hash)
+            var badWsfOff = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, false);
+            badWsfOff.WidescreenFixInstalled = false; badWsfOff.WidescreenFixBorderless = false; badWsfOff.WidescreenFixHash = "";
+            Check("Rejet mismatch WidescreenFix ON/OFF", !ParityEvaluator.EvaluateDetailed(aPre, LocalSnapshot.ParseMap(badWsfOff.Serialize())).Parity2Of2Ready, "");
+
+            var badWsfHash = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, false);
+            badWsfHash.WidescreenFixHash = "deadbeefcafe";
+            Check("Rejet mismatch hash WidescreenFix", !ParityEvaluator.EvaluateDetailed(aPre, LocalSnapshot.ParseMap(badWsfHash.Serialize())).Parity2Of2Ready, "");
+
+            // 2 hotes / 2 clients
+            var twoHostsB = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleHost, false);
+            var eTwoHosts = ParityEvaluator.EvaluateDetailed(aPre, LocalSnapshot.ParseMap(twoHostsB.Serialize()));
+            Check("Rejet 2 Hotes simultanes", !eTwoHosts.Parity2Of2Ready && eTwoHosts.CrossBlockers.Any(x => x.Contains("HOTE")), "");
+
+            var twoClientsA = MakeAlignedSnap("26.10.0.1", "26.10.0.2", Constants.RoleClient, false);
+            var eTwoClients = ParityEvaluator.EvaluateDetailed(twoClientsA, LocalSnapshot.ParseMap(bPre.Serialize()));
+            Check("Rejet 2 Clients simultanes", !eTwoClients.Parity2Of2Ready && eTwoClients.CrossBlockers.Any(x => x.Contains("CLIENT")), "");
+
+            // Mismatch sur chacun des 5 nouveaux packages .u
+            string[] uKeys = { "core_hash", "echelon_menus_hash", "echelon_char_hash", "echelon_ingr_hash", "echelon_pat_hash" };
+            foreach (var k in uKeys)
+            {
+                var rMap = LocalSnapshot.ParseMap(bPre.Serialize());
+                rMap[k] = "ffffffffffff";
+                var ePkg = ParityEvaluator.EvaluateDetailed(aPre, rMap);
+                Check("Rejet mismatch package " + k, !ePkg.Parity2Of2Ready, "");
+            }
+
+            // Mismatch inject_unicast, ports_ok=0, version v3.1.0 incompatible
+            var badUni = LocalSnapshot.ParseMap(bPre.Serialize());
+            badUni["inject_unicast"] = "0";
+            Check("Rejet mismatch inject_unicast", !ParityEvaluator.EvaluateDetailed(aPre, badUni).Parity2Of2Ready, "");
+
+            var badPorts = LocalSnapshot.ParseMap(bPre.Serialize());
+            badPorts["ports_ok"] = "0";
+            Check("Rejet ports_ok=0 cote ami", !ParityEvaluator.EvaluateDetailed(aPre, badPorts).Parity2Of2Ready, "");
+
+            var oldVer = LocalSnapshot.ParseMap(bPre.Serialize());
+            oldVer["client_ver"] = "3.1.0";
+            var eOldVer = ParityEvaluator.EvaluateDetailed(aPre, oldVer);
+            Check("Rejet version client incompatible v3.1.0", !eOldVer.Parity2Of2Ready && eOldVer.CrossBlockers.Any(x => x.Contains("3.1.0")), "");
+
+            // Regression audit : IP Radmin non assignee, canonisation IP, fail-closed cles manquantes
+            var radFake = RadminHelper.InspectCurrentHost("26.10.0.99");
+            Check("Rejet IP Radmin non assignee (26.10.0.99)", !radFake.Ok, radFake.Detail);
+
+            var canonA = MakeAlignedSnap("26.10.0.01", "26.10.0.02", Constants.RoleHost, false);
+            var canonB = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, false);
+            var eCanon = ParityEvaluator.EvaluateDetailed(canonA, LocalSnapshot.ParseMap(canonB.Serialize()));
+            Check("Canonisation IPv4 (26.10.0.01 == 26.10.0.1)", eCanon.Parity2Of2Ready, string.Join(" | ", eCanon.AllDiffs.ToArray()));
+
+            var missIni = LocalSnapshot.ParseMap(bPre.Serialize());
+            missIni.Remove("ini_ok");
+            Check("Fail-closed si ini_ok absent", !ParityEvaluator.EvaluateDetailed(aPre, missIni).Parity2Of2Ready, "");
+
+            var missRun = LocalSnapshot.ParseMap(bPre.Serialize());
+            missRun.Remove("game_running");
+            Check("Fail-closed si game_running absent", !ParityEvaluator.EvaluateDetailed(aPre, missRun).Parity2Of2Ready, "");
+
+            var missHook = LocalSnapshot.ParseMap(bLive.Serialize());
+            missHook.Remove("live_hook");
+            Check("Fail-closed si live_hook absent", !ParityEvaluator.EvaluateDetailed(aLive, missHook).Parity2Of2Ready, "");
+        }
+
+        static void TestIniAuditAndNormalize()
+        {
+            string tmpRoot = Path.Combine(Path.GetTempPath(), "scct_selftest_ini_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string sys = Path.Combine(tmpRoot, "System");
+                string scripts = Path.Combine(sys, "scripts");
+                Directory.CreateDirectory(scripts);
+
+                string sampleGameIni =
+                    "[WinDrv.WindowsClient]\r\n" +
+                    "TextureDetail=High\r\n" +
+                    "StartupFullscreen=True\r\n" +
+                    "TextureDetail=Medium\r\n" +
+                    "[D3DDrv.D3DRenderDevice]\r\n" +
+                    "UseFullscreen=True\r\n" +
+                    "UseTripleBuffering=True\r\n" +
+                    "UseTripleBuffering=False\r\n" +
+                    "[TRANSPORT_INBOUND]\r\n" +
+                    "USE_EMULATOR=true\r\n" +
+                    "[TRANSPORT_OUTBOUND]\r\n" +
+                    "USE_EMULATOR=false\r\n" +
+                    "[SIMULATION]\r\n" +
+                    "MAXFPS=144\r\n";
+                File.WriteAllText(Path.Combine(sys, "SplinterCell3.ini"), sampleGameIni, Encoding.UTF8);
+                File.WriteAllText(Path.Combine(sys, "Settings.ini"), "[Localization]\r\nLanguage=fra\r\n", Encoding.UTF8);
+
+                string sampleWsfIni =
+                    "[MAIN]\r\n" +
+                    "ResX = 1920\r\n" +
+                    "ResY = 1080\r\n" +
+                    "DisableAltTabFix = 1 // test comment\r\n" +
+                    "SkipIntro = 0\r\n" +
+                    "[WINDOWEDMODE]\r\n" +
+                    "ForceWindowedMode = 0\r\n" +
+                    "UsePrimaryMonitor = 0\r\n" +
+                    "CenterWindow = 0\r\n" +
+                    "ForceWindowStyle = 0\r\n" +
+                    "DoNotNotifyOnTaskSwitch = 0\r\n" +
+                    "[MISC]\r\n" +
+                    "FPSLimit = 120\r\n" +
+                    "[BONUS]\r\n" +
+                    "LightSyncRGB = 1\r\n";
+                File.WriteAllText(Path.Combine(scripts, "SplinterCellChaosTheory.WidescreenFix.ini"), sampleWsfIni, Encoding.UTF8);
+
+                var auditBefore = IniAuditHelper.Audit(tmpRoot, true, false, false);
+                Check("Audit INI detecte anomalies (MAXFPS/USE_EMULATOR/Fullscreen/WSF)", !auditBefore.Ok && auditBefore.Issues.Count >= 4, auditBefore.Summary);
+
+                string normErr;
+                bool normOk = IniAuditHelper.Normalize(tmpRoot, true, false, null, out normErr);
+                Check("Normalisation INI (avec WSF) reussie", normOk, normErr);
+
+                string afterRaw = File.ReadAllText(Path.Combine(sys, "SplinterCell3.ini"), Encoding.UTF8);
+                Check("Normalisation INI preserve cles dupliquees stock",
+                    afterRaw.Contains("TextureDetail=High") && afterRaw.Contains("TextureDetail=Medium")
+                    && afterRaw.Contains("UseTripleBuffering=True") && afterRaw.Contains("UseTripleBuffering=False"), "");
+                Check("Backup INI cree dans _Ini_backup", Directory.Exists(Path.Combine(tmpRoot, "_Ini_backup", "System")), "");
+
+                bool wsfBorderAfter = WidescreenFixHelper.IsBorderlessIniConfigured(Path.Combine(scripts, "SplinterCellChaosTheory.WidescreenFix.ini"));
+                var auditAfter = IniAuditHelper.Audit(tmpRoot, true, wsfBorderAfter, false);
+                Check("Re-audit INI apres normalisation (avec WSF) => OK", wsfBorderAfter && auditAfter.Ok, auditAfter.Summary);
+
+                // Cas sans WSF : StartupFullscreen doit devenir True
+                bool normNoWsf = IniAuditHelper.Normalize(tmpRoot, false, false, null, out normErr);
+                var auditNoWsf = IniAuditHelper.Audit(tmpRoot, false, false, false);
+                Check("Normalisation INI sans WSF => StartupFullscreen=True & OK", normNoWsf && auditNoWsf.Ok, auditNoWsf.Summary);
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true); } catch { }
+            }
+        }
+
+        static void TestUdpLoopbackAndPorts()
+        {
+            int[] testPorts = { 19106, 19100, 19103, 19104 };
+            IPAddress ipA = IPAddress.Parse("127.0.0.1");
+            IPAddress ipB = IPAddress.Parse("127.0.0.2");
+
+            Dictionary<string, string> snapSeenByA = null;
+            Dictionary<string, string> snapSeenByB = null;
+            bool committedOnB = false;
+            bool busyFlagB = false;
+
+            var snapA = MakeAlignedSnap("26.10.0.1", "26.10.0.2", Constants.RoleHost, false);
+            var snapB = MakeAlignedSnap("26.10.0.2", "26.10.0.1", Constants.RoleClient, false);
+
+            using (var nodeA = new ParityAndProbeNode(ipA, testPorts, () => snapA, () => false, (ep, m) => snapSeenByA = m, null, null))
+            using (var nodeB = new ParityAndProbeNode(ipB, testPorts, () => snapB, () => busyFlagB, (ep, m) => snapSeenByB = m, (n, ep, sum) => committedOnB = true, null))
+            {
+                string errA, errB;
+                Check("Demarrage nodeA (127.0.0.1:19106)", nodeA.Start(out errA), errA);
+                Check("Demarrage nodeB (127.0.0.2:19106)", nodeB.Start(out errB), errB);
+
+                // 1. Parite bidirectionnelle PING/PONG avec snapshot integre
+                var syncRes = nodeA.SendParitySyncAsync(ipA, ipB, snapA, 2000, CancellationToken.None).GetAwaiter().GetResult();
+                Check("Echange parite bidirectionnel A <-> B", syncRes.Ok && syncRes.RemoteMap != null && snapSeenByB != null && snapSeenByB.ContainsKey("adapter_ip"), syncRes.Error);
+
+                // 2. 4/4 ports ouverts
+                var rAllOk = nodeA.RunBidirectionalPortProbeAsync(ipA, ipB, false, CancellationToken.None).GetAwaiter().GetResult();
+                Thread.Sleep(150);
+                Check("Sonde UDP 4/4 ports OK (fwd 3/3 + rev 3/3, 0% perte)",
+                    rAllOk.Tested && rAllOk.AllOk && rAllOk.Entries.Count == 4 && rAllOk.Entries.All(e => e.Ok && e.Forward.LossPct == 0 && e.Reverse.LossPct == 0),
+                    rAllOk.Error + " " + rAllOk.BlockedDetails);
+                Check("Commit port probe recu par nodeB", committedOnB, "");
+
+                // 3. Port jeu 19103 bloque cote ami (nodeB)
+                nodeB.SetSimulatedDropPorts(new[] { 19103 });
+                var rDropB = nodeA.RunBidirectionalPortProbeAsync(ipA, ipB, false, CancellationToken.None).GetAwaiter().GetResult();
+                var e19103 = rDropB.Entries.FirstOrDefault(e => e.Port == 19103);
+                Check("Detection port jeu 19103 bloque cote AMI",
+                    rDropB.Tested && !rDropB.AllOk && e19103 != null && !e19103.Ok && e19103.DiagnosticText.Contains("AMI"),
+                    e19103 != null ? e19103.DiagnosticText : rDropB.Error);
+                nodeB.SetSimulatedDropPorts(null);
+
+                // 4. Port resync 19104 bloque cote local (nodeA)
+                nodeA.SetSimulatedDropPorts(new[] { 19104 });
+                var rDropA = nodeA.RunBidirectionalPortProbeAsync(ipA, ipB, false, CancellationToken.None).GetAwaiter().GetResult();
+                var e19104 = rDropA.Entries.FirstOrDefault(e => e.Port == 19104);
+                Check("Detection port resync 19104 bloque cote LOCAL",
+                    rDropA.Tested && !rDropA.AllOk && e19104 != null && !e19104.Ok && e19104.DiagnosticText.Contains("TON PC"),
+                    e19104 != null ? e19104.DiagnosticText : rDropA.Error);
+                nodeA.SetSimulatedDropPorts(null);
+
+                // 5. Garde jeu ouvert (nodeB busy)
+                busyFlagB = true;
+                var rBusy = nodeA.RunBidirectionalPortProbeAsync(ipA, ipB, false, CancellationToken.None).GetAwaiter().GetResult();
+                Check("Garde jeu ouvert => BusyGameRunning", rBusy.BusyGameRunning && !rBusy.Tested, rBusy.Error);
+                busyFlagB = false;
+
+                // 6. Rejet SCCT_PORT_PROBE_COMMIT forge sans session active / mauvais nonce
+                bool forgedCommitted = false;
+                using (var nodeSec = new ParityAndProbeNode(IPAddress.Parse("127.0.0.3"), testPorts, () => snapB, () => false, null, (n, ep, sum) => forgedCommitted = true, null, () => "127.0.0.1"))
+                {
+                    string errSec;
+                    nodeSec.Start(out errSec);
+                    using (var spoof = new UdpClient())
+                    {
+                        byte[] fakeCommit = Encoding.UTF8.GetBytes("SCCT_PORT_PROBE_COMMIT|badnonce|1|fake");
+                        spoof.Send(fakeCommit, fakeCommit.Length, new IPEndPoint(IPAddress.Parse("127.0.0.3"), testPorts[0]));
+                        Thread.Sleep(150);
+                    }
+                    Check("Rejet COMMIT forge (mauvais nonce / sans session)", !forgedCommitted, "");
+                }
             }
         }
     }

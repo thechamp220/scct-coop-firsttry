@@ -8,7 +8,7 @@ if not exist "%CSC%" (
 )
 "%CSC%" /target:winexe /platform:x86 /optimize+ /out:"%~dp0SCCTFirstTry.exe" ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:Microsoft.CSharp.dll ^
-  /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll ^
+  /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.ServiceProcess.dll ^
   "%~dp0SCCTFirstTryClient.cs"
 if errorlevel 1 exit /b 1
 echo Compilation reussie : %~dp0SCCTFirstTry.exe
